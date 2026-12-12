@@ -4,7 +4,7 @@
   comfy-tap login URL     save the control panel address and password, e.g. http://my-server:8190
 
   comfy-tap status        state, worker, balance, idle guard
-  comfy-tap gpus          the GPUs free right now, fresh from CloudRift (* = the current choice)
+  comfy-tap gpus          the GPUs free right now, fresh from the provider (* = the current choice)
   comfy-tap gpu CHOICE    pick one: a NAME|DATACENTER from `gpus`, auto (GPU_MATCH), or cheapest
   comfy-tap on [TEMPLATE ...]   rent and set up the worker (optionally preload template models)
   comfy-tap off           terminate the worker
@@ -115,7 +115,7 @@ def status():
     if s["phase"] == "on":
         print("idle       %.0f of %s min" % (s["idle"]["idle_for_s"] / 60, s["idle"]["minutes"]))
     if not s["api_key_present"]:
-        print("NOTE       no CloudRift API key on the server yet (see README)")
+        print("NOTE       no %s API key on the server yet (see README)" % s["provider"]["label"])
     for a in (s.get("alerts") or [])[-3:]:
         print("alert      [%s] %s: %s" % (a["level"], a["title"], a["text"]))
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""comfy-on-tap controller: the CloudRift side of an always-on ComfyUI server.
+"""comfy-on-tap controller: the rented GPU side of an always-on ComfyUI server.
 
 It runs in its own container next to the ComfyUI container and
-  * rents a CloudRift GPU worker on demand (POST /api/on) and terminates it (POST /api/off),
+  * rents a GPU worker on demand (POST /api/on) and terminates it (POST /api/off),
   * sets the worker up over SSH (worker/bootstrap.sh) and holds an SSH tunnel to the worker's ComfyUI,
     which the ComfyUI container's bridge reaches at http://controller:8189,
   * checks the account balance every minute: warns below BALANCE_WARN and terminates the worker before
@@ -12,7 +12,9 @@ It runs in its own container next to the ComfyUI container and
   * downloads models onto the worker on request (from workflow templates or from the bridge on Run),
   * serves a control panel and JSON API on :8190, behind a password (secrets/panel_password).
 
-Standard library only. Money is kept in cents, as the CloudRift API returns it.
+The company that rents out the GPU is behind providers/ (see providers/__init__.py).
+
+Standard library only. Money is kept in cents.
 """
 import collections
 import datetime
@@ -37,6 +39,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+
+import providers
+from providers import ProviderError
 
 
 # ============================================================================= configuration
@@ -74,7 +79,6 @@ WORKER_FILES = pathlib.Path(_env("WORKER_FILES", "/app/worker"))
 SERVER_NODES = pathlib.Path(_env("SERVER_CUSTOM_NODES", "/comfy/custom_nodes"))
 COMFY_URL = _env("COMFY_URL", "http://comfy:8188").rstrip("/")
 
-API = "https://api.cloudrift.ai/api/v1"
 TAG = "comfy-on-tap"
 TUNNEL_PORT = 8189            # the worker's ComfyUI, on this container (docker network only)
 REMOTE_PORT = 8188            # ComfyUI on the worker, bound to its 127.0.0.1
@@ -88,8 +92,6 @@ C = {
     "instance_types": _list("INSTANCE_TYPES"),
     "max_price": _num("MAX_PRICE_PER_HOUR", 2.50) * 100,
     "datacenters": _list("DATACENTERS"),
-    "image_recipe": _env("IMAGE_RECIPE", "Ubuntu 24.04 Server (R580, CUDA 13.3)"),
-    "image_recipe_proprietary": _env("IMAGE_RECIPE_PROPRIETARY", "Ubuntu 24.04 Server (R580 proprietary, CUDA 12.9)"),
     "floor": _num("BALANCE_FLOOR", 5.00) * 100,
     "warn": _num("BALANCE_WARN", 7.50) * 100,
     "start_min_minutes": _num("START_MIN_MINUTES", 20),
@@ -99,7 +101,6 @@ C = {
     "ssh_timeout": _num("SSH_TIMEOUT_MINUTES", 10),
     "rent_retries": int(_num("RENT_RETRIES", 1)),
     "worker_ssh_keys": _list("WORKER_SSH_KEYS", ""),
-    "public_ip": _env("PUBLIC_IP", "0").lower(),     # 0 | 1 | auto (where the datacenter offers them)
     "bad_node_hours": _num("BAD_NODE_HOURS", 24),
     "failed_clear_sessions": max(1, int(_num("FAILED_CLEAR_SESSIONS", 3))),
     "max_hours": _num("MAX_SESSION_HOURS", 0),
@@ -118,9 +119,6 @@ C = {
     "terminate_all_low": _bool("TERMINATE_ALL_ON_LOW_BALANCE"),
 }
 
-FALLBACK_IMAGE = ("https://storage.googleapis.com/cloudrift-vm-disks/disks/github/"
-                  "ubuntu-noble-server-gpu-580-13-20260716-134457.img")
-FALLBACK_CLOUDINIT = "https://storage.googleapis.com/cloudrift-vm-disks/cloudinit/ubuntu-base.cloudinit"
 SAFE_DIR = re.compile(r"^[A-Za-z0-9_\-]+(/[A-Za-z0-9_\-]+)*$")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_\-.+()\[\]]+$")     # no spaces: bootstrap.sh's list is whitespace-separated
 
@@ -157,6 +155,9 @@ def load_log_history():
         pass
 
 
+PROVIDER = providers.load(_env("PROVIDER") or "cloudrift", secrets=SECRETS, env=_env, log=lambda msg: log(msg))
+
+
 # ============================================================================= state
 _state_lock = threading.RLock()
 STATE = {}
@@ -164,7 +165,7 @@ DEFAULT_STATE = {"phase": "off", "detail": "", "alerts": [], "idle_minutes": C["
                  "idle_action": "terminate", "local_port": TUNNEL_PORT}
 INSTANCE_KEYS = ("instance_id", "instance_type", "cost_per_hour_cents", "rented_at", "host", "ssh_port",
                  "user", "setup_done", "ready_at", "failure_at", "datacenter", "terminate_requested_at",
-                 "stop_reason", "last_activity", "hold_until", "node_id", "pending_at_start", "gpu_brand", "recipe", "boot_disk")
+                 "stop_reason", "last_activity", "hold_until", "node_id", "pending_at_start", "gpu_brand", "boot_disk")
 
 
 def _write_state():
@@ -240,12 +241,12 @@ class RT:
     proc = None                       # long-running subprocess of the provision thread
     balance = None                    # cents, as reported
     pending = 0.0
-    holds = {}                # instance id -> cents CloudRift has reserved for it
+    holds = {}                # instance id -> cents the provider has set aside for it
     balance_at = 0.0                  # when the balance was last read
     balance_due = 0.0                 # when to read it again
     balance_err = None
     balance_err_since = None
-    inst = None                       # last /instances/list entry for our instance
+    inst = None                       # our machine, as last read (providers.Machine)
     inst_at = 0.0                     # when `inst` was read: usage since then is added to the estimate
     inst_due = 0.0                    # when to read it again
     worker = None                     # /system_stats from the worker
@@ -282,9 +283,8 @@ class NoWorker(Exception):
 
 
 class KeyRefused(Exception):
-    """SSH answered but never accepted the key. Seen when a machine rented without a public IP reported its
-    host's address, so the host's own SSH answered (see want_public_ip). Not a node fault, and renting again
-    with the same request would fail the same way."""
+    """SSH answered but never accepted the key. Not a node fault, and renting again with the same request would
+    fail the same way."""
 
 
 class NodeFault(Exception):
@@ -308,9 +308,8 @@ def node_bad_mark(node_id):
 
 
 def preferred_nodes(variant, dc):
-    """Node ids to ask for with ByNodeId before 'any node': nodes of this type in this datacenter where a
-    worker came up before, newest first. CloudRift does not let renters list nodes (403), so these come
-    only from the controller's own successes."""
+    """Node ids to ask for before 'any node': nodes of this type in this datacenter where a worker came up before,
+    newest first. Providers may not let renters list nodes, so these come only from the controller's own successes."""
     marks = st_get("node_marks") or {}
     good = sorted((n for n, m in marks.items() if m["mark"] == "good" and m.get("type") in (None, variant)
                    and m.get("dc") in (None, dc)), key=lambda n: -marks[n]["ts"])
@@ -327,105 +326,7 @@ def sleep_or_cancel(seconds):
         raise Cancelled()
 
 
-# ============================================================================= CloudRift API
-class ApiError(Exception):
-    pass
-
-
-def api_key():
-    f = SECRETS / "cloudrift_api_key"
-    try:
-        key = f.read_text().strip()
-    except OSError:
-        key = ""
-    if not key:
-        raise ApiError(f"no CloudRift API key in {f} (see README: Install)")
-    return key
-
-
-def api(path, data, auth=True, timeout=60):
-    body = json.dumps({"version": "~upcoming", "data": data}).encode()
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if auth:
-        headers["X-API-Key"] = api_key()
-    req = urllib.request.Request(API + path, data=body, method="POST", headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read()
-    except urllib.error.HTTPError as e:
-        raise ApiError(f"{path}: HTTP {e.code}: {e.read().decode(errors='replace')[:500]}")
-    except (urllib.error.URLError, OSError) as e:
-        raise ApiError(f"{path}: {getattr(e, 'reason', e)}")
-    if not raw:
-        return {}
-    j = json.loads(raw)
-    return j.get("data", j) if isinstance(j, dict) else j
-
-
-def get_instance(iid):
-    d = api("/instances/list", {"selector": {"ById": [iid]},
-                                "mask": {"with_connection_info": True, "with_usage_info": True}})
-    lst = d.get("instances") or []
-    return lst[0] if lst else None
-
-
-def list_active():
-    d = api("/instances/list", {"selector": {"ByStatus": {"statuses": ["Initializing", "Active", "Deactivating"],
-                                                           "scope": "All"}},
-                                "mask": {"with_usage_info": True}})
-    return d.get("instances") or []
-
-
-def terminate_api(iid):
-    api("/instances/terminate", {"selector": {"ById": [iid]}})
-
-
-def api_key_present():
-    try:
-        api_key()
-        return True
-    except ApiError:
-        return False
-
-
-def ssh_endpoint(inst):
-    host = inst.get("host_address")
-    port = 22
-    for pair in inst.get("port_mappings") or []:       # [internal, external]; accept either order
-        if len(pair) == 2 and 22 in (int(pair[0]), int(pair[1])):
-            port = int(pair[1]) if int(pair[0]) == 22 else int(pair[0])
-    user = "riftuser"
-    vms = inst.get("virtual_machines") or []
-    for vm in vms:
-        for v in (vm.get("login_info") or {}).values():
-            if isinstance(v, dict) and v.get("username"):
-                user = v["username"]
-    ready = all(vm.get("ready") for vm in vms) if vms else True
-    return host, port, user, ready
-
-
-def recipe_for(kmod):
-    """VM image recipe by the GPU's NVIDIA kernel-module support. Volta and older (V100) only work with the
-    proprietary driver; everything newer with the open one."""
-    return C["image_recipe_proprietary"] if kmod == "ProprietaryOnly" else C["image_recipe"]
-
-
-def resolve_image(recipe):
-    try:
-        d = api("/recipes/list", {}, auth=False)
-        for g in d.get("groups", []):
-            for r in g.get("recipes", []):
-                vm = (r.get("details") or {}).get("VirtualMachine") or {}
-                if r.get("name") == recipe and vm.get("image_url"):
-                    return vm["image_url"], vm.get("cloudinit_url") or FALLBACK_CLOUDINIT
-    except ApiError as e:
-        log(f"recipe list failed: {e}")
-    if recipe != C["image_recipe"]:
-        raise RuntimeError(f"VM image recipe '{recipe}' not found in CloudRift's recipe list")
-    log(f"recipe '{recipe}' not found; using the built-in image URL")
-    return FALLBACK_IMAGE, FALLBACK_CLOUDINIT
-
-
+# ============================================================================= what can be rented
 def failure_key(variant, dc):
     return f"{variant}|{dc}"
 
@@ -468,25 +369,7 @@ def record_good_session(variant, dc):
 
 def all_offers():
     """Every free NVIDIA machine with GPU_COUNT GPUs, one entry per variant and datacenter, cheapest first."""
-    d = api("/instance-types/list", {"selector": "All"})
-    out = []
-    for t in d.get("instance_types", []):
-        if (t.get("manufacturer") or "NVIDIA").upper() != "NVIDIA":
-            continue
-        brand = t.get("brand_short") or t.get("name") or "?"
-        kmod = t.get("nvidia_kernel_module_support")
-        for v in t.get("variants", []):
-            if v.get("gpu_count") != C["gpu_count"]:
-                continue
-            for dc, n in (v.get("available_nodes_per_dc") or {}).items():
-                if not n:
-                    continue
-                fail = recent_failure(v["name"], dc)
-                out.append({"name": v["name"], "datacenter": dc, "brand": brand, "kmod": kmod,
-                            "recipe": recipe_for(kmod), "cost_per_hour_cents": v.get("cost_per_hour"),
-                            "vram_gib": round((v.get("vram") or 0) / 2**30), "vcpu": v.get("logical_cpu_count"),
-                            "ram_gib": round((v.get("dram") or 0) / 2**30), "disk_gb": round((v.get("disk") or 0) / 1e9),
-                            "free_nodes": n, "failed": fail, "_variant": v})
+    out = [{**o, "failed": recent_failure(o["name"], o["datacenter"])} for o in PROVIDER.offers(C["gpu_count"])]
     out.sort(key=lambda o: (o["cost_per_hour_cents"] or 0, o["name"], o["datacenter"]))
     return out
 
@@ -532,43 +415,33 @@ def offers(refresh=False):
             RT.offers_err = None
             try:
                 RT.disks = [public_offer(d) for d in saved_disks(offs)]
-            except (ApiError, AttributeError, KeyError, TypeError) as e:     # never at the cost of the GPU list
+            except (ProviderError, AttributeError, KeyError, TypeError) as e:     # never at the cost of the GPU list
                 RT.disks = []
                 log(f"could not list the saved disks: {e}")
-        except ApiError as e:
+        except ProviderError as e:
             RT.offers, RT.offers_err = [], str(e)
         RT.offers_at = time.time()
     return RT.offers
 
 
-# CloudRift keeps the disk of a terminated VM on its machine: for about 10 minutes for sure, then until the machine
-# needs the space. A new VM on that machine can boot from it, and a worker's disk still has ComfyUI and its models.
-WORKER_NAME = "comfy-on-tap-worker"            # a disk has the name of the VM that made it
-GPU_CHOICE = re.compile(r"^(disk:[0-9a-f-]{36}|[A-Za-z0-9_.\-]+(\|[A-Za-z0-9_.\-]+)?)\Z")
-
-
-def parse_time(text):
-    try:
-        return datetime.datetime.fromisoformat(re.sub(r"(\.\d{1,6})\d*", r"\1", text).replace("Z", "+00:00")).timestamp()
-    except (TypeError, ValueError):
-        return None
+# A provider may keep the disk of a terminated machine for a while, and a new machine can start from it. A worker's disk
+# still has ComfyUI and its models.
+WORKER_NAME = "comfy-on-tap-worker"
+GPU_CHOICE = re.compile(r"^(disk:[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,79}|[A-Za-z0-9_.\-]+(\|[A-Za-z0-9_.\-]+)?)\Z")
 
 
 def saved_disks(offs):
     """Saved disks of our workers, newest first: the offer (from all_offers) of the machine type a disk is bound to,
-    plus disk_id, node_id, saved_at and free. `free` means that a machine of that type is free; CloudRift does not
-    tell renters whether it is the one with the disk, so renting can still fail."""
+    plus disk_id, node_id, saved_at and free. `free` means that a machine of that type is free, not necessarily the one
+    with the disk, so renting can still fail."""
     bad, marks, out = st_get("bad_disks") or [], st_get("node_marks") or {}, []
-    for v in api("/volumes/list", {"selector": "All"}).get("volumes") or []:
-        q = (v.get("backend") or {}).get("Qemu") or {}
-        if (v.get("name") != WORKER_NAME or v.get("status") != "Available" or v.get("attached_executor_id")
-                or v.get("id") in bad or not (q.get("node_id") and q.get("instance_type_name") and q.get("variant_name"))):
+    for d in PROVIDER.saved_disks(WORKER_NAME):
+        if d["disk_id"] in bad:
             continue
-        name, dc = f"{q['instance_type_name']}.{q['variant_name']}", (marks.get(q["node_id"]) or {}).get("dc")
+        name, dc = d["type"], (marks.get(d["node_id"]) or {}).get("dc")
         o = next((o for o in offs if o["name"] == name and dc in (None, o["datacenter"])), None)
         out.append({**(o or {"name": name, "datacenter": dc, "brand": name, "vram_gib": None, "cost_per_hour_cents": None}),
-                    "disk_id": v["id"], "node_id": q["node_id"], "free": bool(o),
-                    "saved_at": parse_time(q.get("protected_until")) or parse_time(v.get("updated_at")) or 0})
+                    "disk_id": d["disk_id"], "node_id": d["node_id"], "free": bool(o), "saved_at": d["saved_at"]})
     out.sort(key=lambda d: -d["saved_at"])
     return out
 
@@ -605,21 +478,15 @@ def chosen_offer():
 # ============================================================================= balance
 def refresh_balance():
     try:
-        a = api("/account/info", {}, timeout=30)
-        RT.balance = float(a.get("balance"))
-        RT.pending = float(a.get("pending") or 0)
-        # A new instance gets a "Boot" hold (seen: about 15 minutes of its price): reserved, not yet charged.
-        holds, ended = {}, (st_get("last_session") or {}).get("instance_id")
-        for h in a.get("holds") or []:
-            if isinstance(h, dict) and (not ended or h.get("instance_id") != ended):
-                k = h.get("instance_id")
-                holds[k] = holds.get(k, 0.0) + max(0.0, float(h.get("amount") or 0))
-        RT.holds = holds
+        a = PROVIDER.account()
+        ended = (st_get("last_session") or {}).get("instance_id")           # its hold is released any moment
+        RT.balance, RT.pending = float(a.balance), float(a.pending)
+        RT.holds = {k: v for k, v in a.holds.items() if not ended or k != ended}
         RT.balance_at = time.time()
         RT.balance_due = RT.balance_at + C["poll"]
         RT.balance_err = None
         RT.balance_err_since = None
-    except (ApiError, TypeError, ValueError) as e:
+    except (ProviderError, TypeError, ValueError) as e:
         RT.balance_err = str(e)
         RT.balance_err_since = RT.balance_err_since or time.time()
         RT.balance_due = time.time() + 20
@@ -660,22 +527,19 @@ def set_floor(dollars):
 
 
 def unbilled_cents(st=None):
-    """Usage CloudRift has measured but not yet charged, for our instance."""
+    """Usage the provider has measured but not yet charged, for our instance."""
     st = st or snapshot()
     inst = RT.inst
     if not st.get("instance_id") or not inst:
         return 0.0
     rate = float(st.get("cost_per_hour_cents") or 0)
-    ui = inst.get("usage_info") or {}
-    used = (ui.get("usage") or {}).get("secs") or 0
-    acct = (ui.get("accounted_usage") or {}).get("secs") or 0
-    since_read = max(0.0, time.time() - RT.inst_at) if inst.get("status") == "Active" else 0.0
-    return max(0.0, used - acct + since_read) / 3600 * rate
+    since_read = max(0.0, time.time() - RT.inst_at) if inst.state == "running" else 0.0
+    return max(0.0, inst.used_s - inst.billed_s + since_read) / 3600 * rate
 
 
 def effective_balance(st=None):
-    """What is really left: the reported balance, minus charges CloudRift lists as pending (a negative
-    `pending`: a finished rental shows up there first, while `balance` stays put),
+    """What is really left: the reported balance, minus charges the provider lists as pending (a
+    negative `pending`),
     minus usage of the running worker that is not in `pending` yet. A hold is money set aside for an instance's
     first minutes, so for our own worker the larger of the two counts, not both."""
     if RT.balance is None:
@@ -1127,7 +991,7 @@ def push_secrets(st):
 
 
 def wipe_secrets(st):
-    """CloudRift keeps the disk after the worker is gone, so take the Hugging Face and Civitai tokens off it."""
+    """The provider may keep the disk after the worker is gone, so take the Hugging Face and Civitai tokens off it."""
     if not st.get("host") or not (secret("hf_token") or secret("civitai_token")):
         return
     try:
@@ -1238,8 +1102,8 @@ def est_rate():
 def start_worker(preload=None, extra_models=None):
     with RT.op:
         st = snapshot()
-        if not api_key_present():
-            return False, "No CloudRift API key on the server yet (see README: Install)."
+        if not PROVIDER.key_present():
+            return False, f"No {PROVIDER.label} API key on the server yet (see README: Install)."
         if RT.provision_thread and RT.provision_thread.is_alive():
             return False, "The worker is already starting."
         if st["phase"] == "on":
@@ -1247,9 +1111,11 @@ def start_worker(preload=None, extra_models=None):
         if st["phase"] == "stopping":
             return False, "The worker is still being terminated."
         refresh_balance()
+        if RT.balance_err:
+            refresh_balance()           # a single failed check is not unusual
         eff = effective_balance(st)
-        if eff is None:
-            return False, f"Could not read the CloudRift balance: {RT.balance_err}"
+        if eff is None or RT.balance_err:           # not on the strength of an old balance
+            return False, f"Could not read the {PROVIDER.label} balance: {RT.balance_err}"
         rate = float(st.get("cost_per_hour_cents") or est_rate())
         need = floor_cents() + C["start_min_minutes"] / 60 * rate
         if eff < need:
@@ -1293,7 +1159,7 @@ def provision(preload, extra_models):
                                           st_get("datacenter"))
                 hrs = f"{C['bad_node_hours']:g} h"
                 clears = f"{C['failed_clear_sessions']} good sessions there"
-                # Landing on a node known to be bad: rent again in the same place, since CloudRift may pick
+                # Landing on a node known to be bad: rent again in the same place, since the provider may pick
                 # another node there (the bad one is dropped before SSH, so this costs about a minute).
                 # An unreachable VM is retried only elsewhere, in auto mode (a datacenter's
                 # nodes can share one gateway, so the same place again is usually no use).
@@ -1314,7 +1180,7 @@ def provision(preload, extra_models):
                                    + ("" if others else " (no other matching GPU is free right now)") + ".")
                 retries += 1
                 if same_place:
-                    alert("warn", "Broken CloudRift node: renting again",
+                    alert("warn", f"Broken {PROVIDER.label} node: renting again",
                           f"{variant} in {dc}: {e}. Terminated it; node {(node or '?')[:8]} is skipped for {hrs}.")
                 else:
                     alert("warn", "GPU worker unreachable: trying another",
@@ -1378,10 +1244,10 @@ def abandon_instance(iid):
     """Terminates a worker that never became usable and forgets it, staying in 'starting'."""
     TUNNEL.stop(snapshot())
     try:
-        terminate_api(iid)
-    except ApiError as e:
+        PROVIDER.terminate(iid)
+    except ProviderError as e:
         alert("error", "Could not terminate the unreachable worker",
-              f"{e}. The orphan check retries; check the CloudRift console for {iid}.")
+              f"{e}. The orphan check retries; check the {PROVIDER.label} console for {iid}.")
     with _state_lock:
         for k in INSTANCE_KEYS:
             if k not in ("last_activity", "hold_until"):
@@ -1393,34 +1259,16 @@ ACCOUNT_KEY_NAME = "comfy-on-tap-controller"
 
 
 def worker_ssh_keys():
-    """The rental's ssh_key, sent the way the CloudRift console sends it: saved account keys by id. That is
-    the controller's own key (registered on the account as comfy-on-tap-controller) plus the account keys named
-    in WORKER_SSH_KEYS ('*' = all), so you can also log in to the worker from your own machines."""
+    """What PROVIDER.rent() needs to let the controller's own key in (registered on the account as
+    comfy-on-tap-controller), and the account keys named in WORKER_SSH_KEYS ('*' = all), so you can also log in to the
+    worker from your own machines."""
     pub = SSH_KEY.with_name(SSH_KEY.name + ".pub").read_text().strip()
-    try:
-        keys = api("/ssh-keys/list", {}).get("keys") or []
-        mine = next((k for k in keys if (k.get("public_key") or "").split()[:2] == pub.split()[:2]), None)
-        if not mine:
-            mine = (api("/ssh-keys/add", {"name": ACCOUNT_KEY_NAME, "public_key": pub}) or {}).get("public_key")
-            log(f"registered the controller's SSH key on the CloudRift account as {ACCOUNT_KEY_NAME}")
-            if not (mine or {}).get("id"):
-                keys = api("/ssh-keys/list", {}).get("keys") or []
-                mine = next(k for k in keys if (k.get("public_key") or "").split()[:2] == pub.split()[:2])
-        want = C["worker_ssh_keys"]
-        extra = [k for k in keys if k.get("id") and k["id"] != mine["id"] and k.get("public_key")
-                 and ("*" in want or k.get("name") in want)]
-        # Also appended over SSH after login (a no-op when cloud-init already installed them).
-        RT.extra_keys = [" ".join(k["public_key"].split()[:2]) for k in extra]
-        log("worker SSH keys: " + ", ".join([mine.get("name") or ACCOUNT_KEY_NAME] + [k.get("name") or "?" for k in extra]))
-        return {"ById": [mine["id"]] + [k["id"] for k in extra]}
-    except (ApiError, KeyError, StopIteration, TypeError) as e:
-        log(f"account SSH keys unavailable ({e}); sending the controller's public key")
-        RT.extra_keys = []
-        return {"PublicKeys": [pub]}
+    keys, RT.extra_keys = PROVIDER.ssh_keys(pub, ACCOUNT_KEY_NAME, C["worker_ssh_keys"])
+    return keys
 
 
 def add_extra_keys(st):
-    keys = getattr(RT, "extra_keys", None) or []
+    keys = getattr(RT, "extra_keys", None) or []      # a no-op when the provider already installed them
     if not keys:
         return
     body = "".join(k + "\n" for k in keys)
@@ -1433,17 +1281,6 @@ def add_extra_keys(st):
         log(f"could not add the account SSH keys: {e}")
 
 
-def want_public_ip(variant, dc):
-    """PUBLIC_IP=1 always, auto where the datacenter offers public IPs, 0 never. Some machines need one:
-    without it the rental's address was the host's own, whose SSH refused every key. (Some datacenters ignore
-    the flag and forward a port on a shared gateway instead; that works too.)"""
-    if C["public_ip"] in ("1", "true", "yes"):
-        return True
-    if C["public_ip"] == "auto":
-        return bool(((variant.get("ip_availability_per_dc") or {}).get(dc) or {}).get("public_ips"))
-    return False
-
-
 def rented(iid, o, pending, disk_id=None):
     """Remembers the new worker."""
     try:
@@ -1452,7 +1289,7 @@ def rented(iid, o, pending, disk_id=None):
         pass
     cost = float(o["cost_per_hour_cents"] or 0)
     set_state(instance_id=iid, instance_type=o["name"], cost_per_hour_cents=cost, rented_at=time.time(),
-              datacenter=o["datacenter"], setup_done=False, gpu_brand=o["brand"], recipe=o["recipe"],
+              datacenter=o["datacenter"], setup_done=False, gpu_brand=o["brand"],
               local_port=TUNNEL_PORT, last_activity=time.time(), host=None, ssh_port=None, user=None,
               node_id=None, pending_at_start=pending, boot_disk=disk_id)
     alert("info", "Resumed a GPU worker from its saved disk" if disk_id else "Rented a GPU worker",
@@ -1465,7 +1302,7 @@ def rent_saved(disk_id):
     fresh = "Pick a GPU in the dropdown for a normal start."
     d = next((d for d in saved_disks(all_offers()) if d["disk_id"] == disk_id), None)
     if not d:
-        raise NoWorker(f"the saved disk is gone: CloudRift erases it when its machine needs the space. {fresh}")
+        raise NoWorker(f"the saved disk is gone: {PROVIDER.label} erases it when its machine needs the space. {fresh}")
     if not d["free"]:
         raise NoWorker(f"the saved disk is still there, but no {d['name']} machine is free now. Try again later. {fresh}")
     ssh_keys = worker_ssh_keys()
@@ -1477,20 +1314,10 @@ def rent_saved(disk_id):
     set_state(detail=f"Resuming {d['brand']} {d['name']} ({money(cost)}/h)")
     log(f"resuming {d['name']} on node {d['node_id'][:8]} from saved disk {disk_id} at {money(cost)}/h")
     try:
-        r = api("/instances/rent", {
-            "selector": {"ByNodeId": {"node_id": d["node_id"], "instance_type": d["name"]}},
-            "boot_volume_id": disk_id,          # keeps the disk's own system, so no image
-            "config": {"VirtualMachine": {"cloudinit_url": resolve_image(d["recipe"])[1], "ssh_key": ssh_keys}},
-            "with_public_ip": want_public_ip(d["_variant"], d["datacenter"]),
-            "name": WORKER_NAME,
-            "tags": [TAG],
-        })
-    except ApiError as e:
+        iid = PROVIDER.rent(d, ssh_keys, WORKER_NAME, TAG, node_id=d["node_id"], disk_id=disk_id)
+    except ProviderError as e:
         log(f"resume failed: {e}")
-        raise NoWorker(f"CloudRift could not start the machine with the saved disk; somebody else may be using it. {fresh}")
-    iid = (r.get("instance_ids") or [None])[0]
-    if not iid:
-        raise NoWorker(f"resuming returned no instance id: {r}")
+        raise NoWorker(f"{PROVIDER.label} could not start the machine with the saved disk; somebody else may be using it. {fresh}")
     rented(iid, d, RT.pending, disk_id)
 
 
@@ -1511,38 +1338,21 @@ def rent_new(choice="auto", strict=False):
     last_err = None
     for o in cands:
         check_cancel()
-        v, dcs = o["_variant"], [o["datacenter"]]
-        cost = float(v.get("cost_per_hour") or 0)
+        name, dc, cost = o["name"], o["datacenter"], float(o["cost_per_hour_cents"] or 0)
         eff = effective_balance()
         if eff is not None and eff < floor_cents() + C["start_min_minutes"] / 60 * cost:
-            last_err = f"balance {money(eff)} too low for {v['name']}"
+            last_err = f"balance {money(eff)} too low for {name}"
             continue
-        image, cloudinit = resolve_image(o["recipe"])
         # Nodes where a worker came up before are asked for by id first; then any free node of the type.
-        selectors = [(f"node {n[:8]}", {"ByNodeId": {"node_id": n, "instance_type": v["name"]}})
-                     for n in preferred_nodes(v["name"], o["datacenter"])]
-        selectors.append(("any node", {"ByInstanceTypeAndLocation": {"instance_type": v["name"], "datacenters": dcs}}))
-        for label, selector in selectors:
-            data = {
-                "selector": selector,
-                "config": {"VirtualMachine": {"image_url": image, "cloudinit_url": cloudinit,
-                                              "ssh_key": ssh_keys}},
-                "with_public_ip": want_public_ip(v, o["datacenter"]),
-                "recipe": o["recipe"],              # the console sends the recipe name too
-                "name": WORKER_NAME,
-                "tags": [TAG],
-            }
-            set_state(detail=f"Renting {o['brand']} {v['name']} ({money(cost)}/h)")
-            log(f"renting {v['name']} ({label}) in {dcs} at {money(cost)}/h, image '{o['recipe']}'")
+        for node in preferred_nodes(name, dc) + [None]:
+            label = f"node {node[:8]}" if node else "any node"
+            set_state(detail=f"Renting {o['brand']} {name} ({money(cost)}/h)")
+            log(f"renting {name} ({label}) in {dc} at {money(cost)}/h")
             try:
-                r = api("/instances/rent", data)
-            except ApiError as e:
+                iid = PROVIDER.rent(o, ssh_keys, WORKER_NAME, TAG, node_id=node)
+            except ProviderError as e:
                 last_err = str(e)
-                log(f"rent {v['name']} ({label}) failed: {e}")
-                continue
-            iid = (r.get("instance_ids") or [None])[0]
-            if not iid:
-                last_err = f"rent returned no instance id: {r}"
+                log(f"rent {name} ({label}) failed: {e}")
                 continue
             rented(iid, o, RT.pending)
             return
@@ -1555,28 +1365,27 @@ def wait_vm():
     while True:
         check_cancel()
         try:
-            inst = get_instance(iid)
-        except ApiError as e:
+            inst = PROVIDER.machine(iid)
+        except ProviderError as e:
             log(f"instance check failed: {e}")
             sleep_or_cancel(10)
             continue
         RT.inst, RT.inst_at = inst, time.time()
         RT.inst_due = RT.inst_at + 30
-        status = inst.get("status") if inst else "missing"
-        if status in ("Failed", "Inactive", "Deactivating", "missing"):
-            raise RuntimeError(f"the instance is {status}: {json.dumps((inst or {}).get('failure'))[:300]}")
-        node = inst.get("node_id")
+        status = inst.status if inst else "missing"
+        if not inst or inst.state in ("failed", "ended", "stopping"):
+            raise RuntimeError(f"the instance is {status}: {inst and inst.failure}")
+        node = inst.node_id
         if node and node != st_get("node_id"):
             set_state(node_id=node)
             bad = None if st_get("boot_disk") else node_bad_mark(node)       # a saved disk is on this node only
             if bad:
                 raise NodeFault(f"it landed on node {node[:8]}, which {bad.get('reason') or 'failed'} recently")
-        host, port, user, ready = ssh_endpoint(inst)
-        if status == "Active" and host and ready:
-            set_state(host=host, ssh_port=port, user=user)
-            log(f"VM ready: {user}@{host} port {port}")
+        if inst.state == "running" and inst.host and inst.ready:
+            set_state(host=inst.host, ssh_port=inst.port, user=inst.user)
+            log(f"VM ready: {inst.user}@{inst.host} port {inst.port}")
             return
-        set_state(detail=f"Waiting for the VM ({status}{', booting' if status == 'Active' else ''})")
+        set_state(detail=f"Waiting for the VM ({status}{', booting' if inst.state == 'running' else ''})")
         if time.time() > deadline:
             raise RuntimeError("the VM did not become ready in 25 minutes")
         sleep_or_cancel(10)
@@ -1617,7 +1426,7 @@ def wait_ssh():
 
 
 def stop_worker(reason, by="user"):
-    """Asks CloudRift to terminate the worker. The guard confirms it and retries if needed."""
+    """Asks the provider to terminate the worker. The guard confirms it and retries if needed."""
     RT.cancel.set()
     p = RT.proc
     if p is not None and p.poll() is None:
@@ -1635,9 +1444,9 @@ def stop_worker(reason, by="user"):
               terminate_requested_at=time.time())
     log(f"terminating {iid}: {reason} ({by})")
     try:
-        terminate_api(iid)
-    except ApiError as e:
-        alert("error", "Terminate request failed; retrying", f"{e}. CloudRift may still be billing {iid[:8]}.")
+        PROVIDER.terminate(iid)
+    except ProviderError as e:
+        alert("error", "Terminate request failed; retrying", f"{e}. {PROVIDER.label} may still be billing {iid[:8]}.")
         return False, f"Terminate failed ({e}); the guard keeps retrying."
     RT.inst_due = 0         # confirm on the next guard tick
     return True, "Terminating the worker."
@@ -1647,7 +1456,7 @@ def finish_stop(inst):
     st = snapshot()
     hrs = (time.time() - (st.get("rented_at") or time.time())) / 3600
     cost = hrs * float(st.get("cost_per_hour_cents") or 0)
-    secs = ((inst or {}).get("usage_info") or {}).get("usage", {}).get("secs")
+    secs = inst.used_s if inst else 0
     if secs:
         hrs, cost = secs / 3600, secs / 3600 * float(st.get("cost_per_hour_cents") or 0)
     reason = st.get("stop_reason") or "stopped"
@@ -1680,7 +1489,7 @@ def guard_loop():
 
 def guard_tick():
     now = time.time()
-    if api_key_present() and now >= RT.balance_due:
+    if PROVIDER.key_present() and now >= RT.balance_due:
         refresh_balance()
     st = snapshot()
     phase, iid = st["phase"], st.get("instance_id")
@@ -1689,23 +1498,20 @@ def guard_tick():
     # -- instance status (also confirms terminations)
     if iid and now >= RT.inst_due and not (provisioning and not st.get("host")):
         try:
-            inst = get_instance(iid)
+            inst = PROVIDER.machine(iid)
             RT.inst, RT.inst_at = inst, time.time()
             RT.inst_due = RT.inst_at + (10 if st_get("phase") == "stopping" else 30)
-            status = inst.get("status") if inst else "missing"
-            if status in ("Inactive", "Failed", "missing"):
+            if not inst or inst.state in ("ended", "failed"):
                 if phase == "stopping":
                     finish_stop(inst)
                 elif not provisioning:
-                    set_state(stop_reason=f"CloudRift reports the instance {status}")
+                    set_state(stop_reason=f"{PROVIDER.label} reports the instance {inst.status if inst else 'missing'}")
                     finish_stop(inst)
                 return
-            drain = (inst or {}).get("node_drain_info")
-            if drain and "drain" not in RT.warned:
+            if inst.draining and "drain" not in RT.warned:
                 RT.warned.add("drain")
-                alert("warn", "CloudRift is draining the worker's host",
-                      f"{drain.get('reason', '')} (stop at {drain.get('scheduled_stop_at')}). Save your work.")
-        except ApiError as e:
+                alert("warn", f"{PROVIDER.label} is draining the worker's host", f"{inst.draining}. Save your work.")
+        except ProviderError as e:
             RT.inst_due = now + (5 if phase == "stopping" else 15)
             log(f"instance check failed: {e}")
 
@@ -1717,9 +1523,9 @@ def guard_tick():
         set_state(terminate_requested_at=now)
         log(f"instance {iid} still not terminated; asking again")
         try:
-            terminate_api(iid)
-        except ApiError as e:
-            alert("error", "Terminate still failing", f"{e}. Check the CloudRift console: instance {iid}.")
+            PROVIDER.terminate(iid)
+        except ProviderError as e:
+            alert("error", "Terminate still failing", f"{e}. Check the {PROVIDER.label} console: instance {iid}.")
 
     # -- balance guard
     eff = effective_balance(st)
@@ -1728,7 +1534,7 @@ def guard_tick():
     if eff is not None:
         if iid and phase in ("starting", "on", "error"):
             if eff - guard_margin(rate) < floor:
-                alert("error", f"CloudRift balance below {money(floor)}: terminating the GPU worker",
+                alert("error", f"{PROVIDER.label} balance below {money(floor)}: terminating the GPU worker",
                       f"Balance is about {money(eff)}. Top up or lower the cutoff to use the GPU again.")
                 stop_worker(f"balance below {money(floor)}", by="guard")
                 if C["terminate_all_low"]:
@@ -1737,20 +1543,20 @@ def guard_tick():
             if eff < warn and "balance" not in RT.warned:
                 RT.warned.add("balance")
                 mins = (eff - floor) / rate * 60 if rate else 0
-                alert("warn", f"CloudRift balance low: {money(eff)}",
+                alert("warn", f"{PROVIDER.label} balance low: {money(eff)}",
                       f"The worker will be terminated automatically in about {mins:.0f} min, "
                       f"before the balance reaches {money(floor)}.")
         if eff >= warn + 50:
             RT.warned.discard("balance")
         if eff < floor and "floor" not in RT.warned:
             RT.warned.add("floor")
-            alert("warn", f"CloudRift balance is {money(eff)}, below {money(floor)}",
+            alert("warn", f"{PROVIDER.label} balance is {money(eff)}, below {money(floor)}",
                   "The GPU worker cannot be turned on until you top up or lower the cutoff.")
         elif eff >= floor + 50:
             RT.warned.discard("floor")
     elif iid and RT.balance_err_since and now - RT.balance_err_since > 600 and "balance_err" not in RT.warned:
         RT.warned.add("balance_err")
-        alert("error", "Cannot read the CloudRift balance",
+        alert("error", f"Cannot read the {PROVIDER.label} balance",
               f"{RT.balance_err}. The balance guard is blind while the worker runs; turn it off if unsure.")
     if RT.balance_err is None:
         RT.warned.discard("balance_err")
@@ -1808,44 +1614,42 @@ def guard_tick():
         RT.provision_thread.start()
 
     # -- what turning on would rent (shown in the panel and the power button)
-    if phase == "off" and api_key_present() and now - RT.offers_at > 120:
+    if phase == "off" and PROVIDER.key_present() and now - RT.offers_at > 120:
         offers(refresh=True)
 
     # -- orphans and other instances
-    if api_key_present() and now - RT.orphans_at > 300:
+    if PROVIDER.key_present() and now - RT.orphans_at > 300:
         RT.orphans_at = now
         check_orphans(provisioning)
 
 
 def check_orphans(provisioning):
     try:
-        active = list_active()
-    except ApiError as e:
+        active = PROVIDER.machines()
+    except ProviderError as e:
         log(f"instance list failed: {e}")
         return
     mine = st_get("instance_id")
     others = []
     for i in active:
-        if i.get("id") == mine:
+        if i.id == mine:
             continue
-        rate = (i.get("resource_info") or {}).get("cost_per_hour")
-        info = {"id": i.get("id"), "name": i.get("instance_name"), "status": i.get("status"),
-                "type": (i.get("resource_info") or {}).get("instance_type"), "cost_per_hour_cents": rate,
-                "tags": i.get("tags") or []}
-        if TAG in (i.get("tags") or []) and not provisioning:
-            if RT.orphan_seen.get(i["id"]):
+        info = {"id": i.id, "name": i.name, "status": i.status, "type": i.type, "cost_per_hour_cents": i.cost_per_hour_cents,
+                "tags": i.tags}
+        if TAG in i.tags and not provisioning:
+            if RT.orphan_seen.get(i.id):
                 alert("warn", "Terminating an orphaned comfy-on-tap worker",
-                      f"Instance {i['id'][:8]} ({info['type']}) carries the comfy-on-tap tag but is not the current worker.")
+                      f"Instance {i.id[:8]} ({i.type}) carries the comfy-on-tap tag but is not the current worker.")
                 try:
-                    terminate_api(i["id"])
-                except ApiError as e:
-                    alert("error", "Could not terminate the orphan", f"{e}. Terminate {i['id']} in the console.")
+                    PROVIDER.terminate(i.id)
+                except ProviderError as e:
+                    alert("error", "Could not terminate the orphan", f"{e}. Terminate {i.id} in the console.")
             else:
-                RT.orphan_seen[i["id"]] = time.time()
+                RT.orphan_seen[i.id] = time.time()
         else:
             others.append(info)
     if others and {o["id"] for o in others} != {o["id"] for o in RT.others}:
-        alert("warn", f"{len(others)} other CloudRift instance(s) running",
+        alert("warn", f"{len(others)} other {PROVIDER.label} instance(s) running",
               "Not managed by comfy-on-tap (they also use the balance): " +
               ", ".join(f"{o['name'] or o['id'][:8]} {money(o['cost_per_hour_cents'])}/h" for o in others))
     RT.others = others
@@ -1854,9 +1658,9 @@ def check_orphans(provisioning):
 def terminate_others(reason):
     for o in RT.others:
         try:
-            terminate_api(o["id"])
+            PROVIDER.terminate(o["id"])
             alert("warn", "Terminated another instance", f"{o['name'] or o['id'][:8]} ({reason}).")
-        except ApiError as e:
+        except ProviderError as e:
             alert("error", "Could not terminate another instance", f"{o['id']}: {e}")
 
 
@@ -1871,7 +1675,7 @@ def status():
         up = now - (st.get("rented_at") or now)
         inst = {"id": st["instance_id"], "type": st.get("instance_type"), "cost_per_hour_cents": rate,
                 "rented_at": st.get("rented_at"), "uptime_s": up, "cost_so_far_cents": up / 3600 * rate,
-                "datacenter": st.get("datacenter"), "status": (RT.inst or {}).get("status"),
+                "datacenter": st.get("datacenter"), "status": RT.inst.status if RT.inst else None,
                 "node_id": st.get("node_id"),
                 "ssh": f"ssh -p {st['ssh_port']} {st['user']}@{st['host']}" if st.get("host") else None}
     w = None
@@ -1900,7 +1704,8 @@ def status():
         "gpu_choice": st.get("gpu_choice") or "auto",
         "offers": RT.offers or [],
         "disks": RT.disks,
-        "api_key_present": api_key_present(),
+        "api_key_present": PROVIDER.key_present(),
+        "provider": {"label": PROVIDER.label, "console_url": PROVIDER.console_url, "keeps_disks": PROVIDER.keeps_disks},
         "ssh_public_key": SSH_KEY.with_name(SSH_KEY.name + ".pub").read_text().strip() if SSH_KEY.exists() else None,
         "config": {k: C[k] for k in ("gpu_match", "max_price", "idle_minutes", "failure_grace",
                                      "max_hours", "comfy_ref", "default_preload", "comfy_public_url", "start_min_minutes")},
@@ -2164,8 +1969,8 @@ def main():
     bridge_token()
     log(f"controller starting; phase {STATE['phase']}, instance {STATE.get('instance_id') or '-'}; "
         f"cutoff {money(floor_cents())}, warn {money(warn_cents())}, idle {C['idle_minutes']:g} min")
-    if not api_key_present():
-        log(f"no API key yet: put it in {SECRETS / 'cloudrift_api_key'}")
+    if not PROVIDER.key_present():
+        log(f"no API key yet: put it in {SECRETS / PROVIDER.key_file}")
     log("the control panel password is in the data folder: controller/secrets/panel_password")
     threading.Thread(target=guard_loop, daemon=True, name="guard").start()
     threading.Thread(target=download_loop, daemon=True, name="downloads").start()

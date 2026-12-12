@@ -1,7 +1,7 @@
 """comfy-on-tap: GPU power button for an always-on ComfyUI server.
 
 Adds a power button to ComfyUI's top bar (web/power.js) and proxies a few routes to the
-controller container, which rents, sets up and terminates the CloudRift worker:
+controller container, which rents, sets up and terminates the GPU worker:
 
   GET  /ontap/status                 -> controller /api/status
   POST /ontap/login                  -> controller /api/login (sets the login cookie)

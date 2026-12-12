@@ -343,7 +343,7 @@ class Bridge:
                         await self.finalize(pid, "error")
                         await self.send_to(job["sid"], "execution_error", {
                             "prompt_id": pid, "node_id": None, "node_type": "", "executed": [],
-                            "exception_message": "The CloudRift worker lost this job (it restarted or was replaced).",
+                            "exception_message": "The GPU worker lost this job (it restarted or was replaced).",
                             "exception_type": "CloudRiftWorkerLost", "traceback": [],
                             "current_inputs": {}, "current_outputs": {}, "timestamp": int(time.time() * 1000)})
                     continue
@@ -389,7 +389,7 @@ def merge_object_info(local, remote):
         ldef = merged.get(name)
         if ldef is None:                                    # node that only the worker has
             rdef = copy.deepcopy(rdef)
-            rdef["description"] = ((rdef.get("description") or "") + " (on CloudRift worker only)").strip()
+            rdef["description"] = ((rdef.get("description") or "") + " (on the GPU worker only)").strip()
             merged[name] = rdef
             continue
         ldef = copy.deepcopy(ldef)
@@ -432,7 +432,7 @@ async def cloudrift_prompt(request):
     if not bridge.connected:
         return _error(503, "The GPU worker is not on",
                       "Turn it on with the power button in the top bar (or the control panel on port 8190) "
-                      "and wait until it is green, or switch Settings > CloudRift > Run workflows on to 'local' "
+                      "and wait until it is green, or switch Settings > comfy-on-tap > Run workflows on to 'local' "
                       "(a server without a GPU is slow).")
     body = await request.json()
     prompt = body.get("prompt")
@@ -441,7 +441,7 @@ async def cloudrift_prompt(request):
     try:
         await bridge.upload_inputs(prompt)
     except Exception as e:
-        return _error(502, "could not upload input files to the CloudRift worker", str(e))
+        return _error(502, "could not upload input files to the GPU worker", str(e))
     pid = str(uuid.uuid4())
     extra = body.get("extra_data") or {}
     extra.setdefault("create_time", int(time.time() * 1000))
@@ -475,7 +475,7 @@ async def cloudrift_prompt(request):
             text, code = await r.text(), r.status
     except Exception as e:
         bridge.jobs.pop(pid, None)
-        return _error(502, "CloudRift worker did not accept the prompt", str(e))
+        return _error(502, "The GPU worker did not accept the prompt", str(e))
     if code != 200:
         bridge.jobs.pop(pid, None)
     else:

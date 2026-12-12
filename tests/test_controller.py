@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import sys
 import tempfile
 import threading
 import time
@@ -19,6 +20,7 @@ os.environ.update(DATA_DIR=TMP.name, WORKER_FILES=str(ROOT / "worker"), BIND_IP=
                   COMFY_PUBLIC_URL="http://gpu.example:8188", CONTROLLER_PUBLIC_URL="http://gpu.example:8190",
                   BALANCE_FLOOR="5", BALANCE_WARN="7.5", IDLE_MINUTES="30", FAILURE_GRACE_MINUTES="10",
                   MAX_SESSION_HOURS="0", NTFY_URL="", GPU_MATCH="RTX PRO 6000", MAX_PRICE_PER_HOUR="2.50")
+sys.path.insert(0, str(ROOT / "controller"))              # for providers/, as when controller.py runs by itself
 spec = importlib.util.spec_from_file_location("controller", ROOT / "controller" / "controller.py")
 ctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ctl)
@@ -74,7 +76,7 @@ class FakeCloudRift:
         if path == "/instances/rent":
             self.rent_requests.append(data)
             if self.refuse_rent:
-                raise ctl.ApiError("node is not available")
+                raise ctl.ProviderError("node is not available")
             self.rented += 1
             self.add("rented", data["tags"])
             return {"instance_ids": ["rented"]}
@@ -88,7 +90,7 @@ class Base(unittest.TestCase):
         ctl.SECRETS.mkdir(exist_ok=True)
         (ctl.SECRETS / "cloudrift_api_key").write_text("fake")
         ctl.PASSWORD_FILE.write_text("correct horse\n")
-        self.cloud = ctl.api = FakeCloudRift()
+        self.cloud = ctl.PROVIDER.api = FakeCloudRift()
         ctl.STATE.clear()
         ctl.STATE.update({"phase": "off", "detail": "", "alerts": [], "idle_minutes": 30})
         ctl.TUNNEL.ensure = lambda st: True
@@ -188,8 +190,8 @@ class MoneyGuards(Base):
         self.worker_on()
         ctl.guard_tick()
         ctl.RT.inst_at -= 600                                                # last read 10 minutes ago
-        real, ctl.get_instance = ctl.get_instance, lambda iid: (_ for _ in ()).throw(ctl.ApiError("down"))
-        self.addCleanup(setattr, ctl, "get_instance", real)
+        real, ctl.PROVIDER.machine = ctl.PROVIDER.machine, lambda iid: (_ for _ in ()).throw(ctl.ProviderError("down"))
+        self.addCleanup(setattr, ctl.PROVIDER, "machine", real)
         ctl.RT.inst_due = 0
         ctl.guard_tick()
         self.assertAlmostEqual(ctl.effective_balance(), 2000 - 195 / 6, delta=1.0)
@@ -333,7 +335,7 @@ class SavedDisks(Base):
         self.assertEqual([d["disk_id"] for d in ctl.RT.disks], [new, busy, old])
         self.assertEqual([d["free"] for d in ctl.RT.disks], [True, False, True])
         self.assertEqual(ctl.RT.disks[0]["cost_per_hour_cents"], 195)
-        self.assertNotIn("_variant", ctl.RT.disks[0])
+        self.assertEqual([k for k in ctl.RT.disks[0] if k.startswith("_")], [])
 
     def test_a_disk_list_error_does_not_hide_the_gpus(self):
         self.cloud.volumes = ["not what we expect"]
@@ -423,8 +425,8 @@ class Tokens(Base):
         self.addCleanup((ctl.SECRETS / "hf_token").unlink)
         self.worker_on()
         run = lambda cmd, **kw: order.append(cmd[-1])
-        real = ctl.api
-        ctl.api = lambda path, data, **kw: (order.append(path), real(path, data))[1]
+        real = ctl.PROVIDER.api
+        ctl.PROVIDER.api = lambda path, data, **kw: (order.append(path), real(path, data))[1]
         with mock.patch.object(ctl.subprocess, "run", run):
             ctl.stop_worker("turned off")
         self.assertIn("rm -f secrets.env", order[0])

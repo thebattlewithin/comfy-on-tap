@@ -38,8 +38,8 @@ Be aware:
 
 - It works **only with CloudRift**.
 - This version has been installed from scratch on one server and used with rented **V100s**: log in, turn on, download a model,
-  make an image, turn off. That was before saved disks and the adjustable cutoff were added. Saved disks, the other two GPUs and the
-  video clip were tried only on the private version this was made from, and changing the cutoff only in tests.
+  make an image, turn off. Saved disks, the other two GPUs and the video clip were tried only on the private version this was made
+  from, and changing the cutoff only in tests.
 - **The idle guard and the balance guard have each ended one real session on their own.** The failed-setup and session-limit
   guards are covered only by automated tests. Keep an eye on your first few sessions.
 - Large video models (Wan 2.2 14B, LTX) and the L40S have not been tried.
@@ -109,8 +109,9 @@ new machine downloads what it needs again, unless you resume:
 
 **Resume from a saved disk.** CloudRift usually keeps a machine's disk for a while after you turn it off, at no charge, and a new
 machine can start from it. ComfyUI and the models are then already there. Such disks are at the top of the GPU list as
-"Resume: ...". Treat it as a bonus: CloudRift promises about 10 minutes, and after that erases the disk when it needs the space. It
-also only works while that same machine is free. If the disk is gone or the machine is taken, nothing is rented and you can start
+"Resume: ...". Treat it as a bonus. Not every session leaves a disk: of four sessions on one machine, only the first one's was kept.
+One that is listed is kept for about 10 minutes, and after that until CloudRift needs the space. It also only works while that same
+machine is free. If the disk is gone or the machine is taken, nothing is rented and you can start
 normally.
 
 **Custom nodes:** install them with the Manager, or list them in `comfy/custom-nodes.txt`. Nodes that need CUDA to install go in
@@ -180,7 +181,8 @@ Your workflows, results and keys stay in `data/` until you delete it. In the Clo
 
 ## Development
 
-The controller uses only Python's standard library. The tests use a fake CloudRift and rent nothing:
+The controller uses only Python's standard library. The tests use stand-ins for CloudRift and for a made-up second provider, and
+rent nothing:
 
 ```bash
 python3 -m unittest discover tests
@@ -189,11 +191,23 @@ python3 -m unittest discover tests
 | Path | What it is |
 |---|---|
 | `controller/` | Rents and sets up the GPU, holds the tunnel, runs the guards, serves the control panel |
+| `controller/providers/` | Everything that knows about the company that rents out the GPU |
 | `custom_nodes/comfy-on-tap/` | The power button in ComfyUI |
 | `custom_nodes/comfy-on-tap-bridge/` | Sends Run to the GPU and brings the results back |
 | `comfy/` | The server's ComfyUI image and its custom nodes |
 | `worker/` | The setup script that runs on the GPU machine |
 | `client/` | Optional tools for your own computer |
+
+### Adding another GPU provider
+
+CloudRift is the only provider so far, but the rest of the code does not depend on it. To add one:
+
+1. Read `controller/providers/__init__.py`. It says what a provider must do, and the rules that protect people's money.
+2. Write `controller/providers/NAME.py`, with `cloudrift.py` as the example.
+3. Add it to `PROVIDERS` in `tests/test_providers.py`, with a stand-in for its API. That checks the promises every provider must keep.
+4. Set `PROVIDER=NAME` in `config.env` and try it with a small balance.
+
+`worker/bootstrap.sh` expects a full Ubuntu machine with `sudo` and systemd. A company that rents out containers also needs changes there.
 
 ## License
 

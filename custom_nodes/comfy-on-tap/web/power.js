@@ -1,4 +1,4 @@
-// comfy-on-tap: a power button in ComfyUI's top bar for the CloudRift GPU worker.
+// comfy-on-tap: a power button in ComfyUI's top bar for the rented GPU worker.
 // Click it for status, balance, on/off, hold, and "download this workflow's models".
 // The controller (port 8190) does the work; these calls go through /ontap/* on this server.
 import { app } from "../../scripts/app.js";
@@ -70,7 +70,7 @@ const dayOf = (ts) => new Date(ts * 1000).toLocaleDateString([], { month: "short
 function diskLabel(d) {
   return `Resume: ${d.brand}${d.vram_gib ? ` · ${d.vram_gib} GB · ${money(d.cost_per_hour_cents)}/h` : ""} · saved ${dayOf(d.saved_at)}${d.free ? "" : " (machine busy now)"}`;
 }
-// A chosen disk is not in the list while it is in use, for a moment after that, and when CloudRift has erased it.
+// A chosen disk is not in the list while it is in use, for a moment after that, and when the provider has erased it.
 const diskSoon = (s) => s.now - (s.last_session?.ended || 0) < 180;
 const missingChoice = (c, s) => (c.startsWith("disk:") ? `Saved disk (${s.phase !== "off" ? "in use" : diskSoon(s) ? "back in a minute or two" : "no longer there"})` : `${c.replace("|", " in ")} (not free now)`);
 
@@ -112,13 +112,13 @@ function render() {
       </div>
       ${S.offer ? "" : `<div class="ontap-warn">${S.gpu_choice === "auto" ? `No ${esc(match)} is free under ${cap}/h right now: pick a GPU.`
         : S.gpu_choice === "cheapest" ? `No GPU is free under ${cap}/h right now.`
-        : S.gpu_choice.startsWith("disk:") ? (diskSoon(S) ? "CloudRift is still saving that disk. It should be back in this list in a minute or two."
+        : S.gpu_choice.startsWith("disk:") ? (diskSoon(S) ? `${esc(S.provider.label)} is still saving that disk. It should be back in this list in a minute or two.`
         : "That saved disk cannot be used right now: pick a GPU for a normal start.") : "The chosen GPU is not free right now."}</div>`}`;
   }
   pop.innerHTML = `
     <div class="ontap-rows">${rows.map(([k, v]) => `<div class="k">${esc(k)}</div><div>${v}</div>`).join("")}</div>
     ${gpuSel}
-    ${!S.api_key_present ? `<div class="ontap-warn">No CloudRift API key on the server yet (see README).</div>` : ""}
+    ${!S.api_key_present ? `<div class="ontap-warn">No ${esc(S.provider.label)} API key on the server yet (see README).</div>` : ""}
     ${lowBlock ? `<div class="ontap-warn">Balance below ${money(b.floor_cents)}: top up or lower the cutoff to turn the GPU on.</div>` : ""}
     <div class="ontap-btns">
       ${p === "off" ? `<button data-a="on" class="primary" ${lowBlock || !S.api_key_present ? "disabled" : ""}>Turn on</button>` : ""}
@@ -168,7 +168,7 @@ function failedNote(f) {
   return ` ⚠ failed ${new Date(f.ts * 1000).toLocaleDateString([], { month: "short", day: "numeric" })} · clears after ${n} more good session${n === 1 ? "" : "s"}`;
 }
 
-// Ask the controller for a fresh list of free GPUs from CloudRift (the list otherwise refreshes every 90 s).
+// Ask the controller for a fresh list of free GPUs (the list otherwise refreshes every 90 s).
 async function refreshOffers() {
   if (refreshingOffers) return;
   refreshingOffers = true;
@@ -190,7 +190,7 @@ async function refreshOffers() {
 function cutoffHint(b) {
   const example = b.cents == null ? 0 : Math.round(b.cents * 0.1);
   return `Minimum $0.01. A lower cutoff ${example >= 1 && example < b.floor_cents ? `(e.g. ${money(example)}) ` : ""}allows for longer runtime, `
-    + "but leaves less room if CloudRift's figures lag behind.";
+    + `but leaves less room if ${S.provider.label}'s figures lag behind.`;
 }
 // What to ask before saving a cutoff that leaves too little to work with: [text, button] or null.
 function cutoffCaution(dollars) {
@@ -233,7 +233,8 @@ async function act(a) {
     if (S.phase === "off" && !(await ask(`${o?.disk_id ? "Resume the saved" : "Rent"} ${what}? It bills until it is turned off; the idle guard turns it off after ${S.idle.minutes} min without work.`, o?.disk_id ? "Resume it" : "Rent it"))) return;
     await call("on", {});
   } else if (a === "off") {
-    if (!(await ask("Terminate the GPU worker? Your outputs on the server are kept. CloudRift may keep its disk for a while, so you can resume from it later, but do not count on that.", "Terminate", true))) return;
+    if (!(await ask("Terminate the GPU worker? Your outputs on the server are kept. " + (S.provider.keeps_disks
+      ? `${S.provider.label} may keep its disk for a while, so you can resume from it later, but do not count on that.` : "The models on it are erased."), "Terminate", true))) return;
     await call("off", {});
   } else if (a === "floor") {
     const dollars = await ask(cutoffHint(S.balance), "Save", false, (S.balance.floor_cents / 100).toFixed(2));

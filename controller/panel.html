@@ -115,10 +115,10 @@ button.icon.spin svg { animation: spin .8s linear infinite; }
     </section>
 
     <section class="card">
-      <h2>CloudRift balance</h2>
+      <h2 id="balTitle">Balance</h2>
       <div class="row" style="justify-content:space-between">
         <div class="big-num" id="balance">…</div>
-        <a href="https://console.cloudrift.ai/console" target="_blank" rel="noopener">CloudRift Console ↗</a>
+        <a id="console" target="_blank" rel="noopener" hidden></a>
       </div>
       <dl class="kv" style="margin-top:8px" id="balKv"></dl>
       <form style="margin-top:12px" id="floorForm">
@@ -217,7 +217,7 @@ async function post(path, body) {
 function cutoffHint(b) {
   const example = b.cents == null ? 0 : Math.round(b.cents * 0.1);
   return `Minimum $0.01. A lower cutoff ${example >= 1 && example < b.floor_cents ? `(e.g. ${money(example)}) ` : ""}allows for longer runtime, `
-    + "but leaves less room if CloudRift's figures lag behind.";
+    + `but leaves less room if ${S.provider.label}'s figures lag behind.`;
 }
 // What to ask before saving a cutoff that leaves too little to work with: [text, button] or null.
 function cutoffCaution(dollars) {
@@ -250,15 +250,19 @@ function render(s) {
   $("offer").textContent = !running && o ? `${o.disk_id ? `Will resume from the disk saved ${dayOf(o.saved_at)}:` : "Will rent"} ${o.brand} ${o.name} in ${o.datacenter}: ${o.vram_gib} GB VRAM, ${o.vcpu} vCPU, ${o.ram_gib} GB RAM, ${o.disk_gb} GB disk, ${money(o.cost_per_hour_cents)}/h` :
     (!running ? (s.gpu_choice === "auto" ? `No ${s.config.gpu_match} is free under ${money(s.config.max_price)}/h. Pick a GPU above.`
       : s.gpu_choice === "cheapest" ? `No GPU is free under ${money(s.config.max_price)}/h right now.`
-      : s.gpu_choice.startsWith("disk:") ? (diskSoon(s) ? "CloudRift is still saving that disk. It should be back in this list in a minute or two."
+      : s.gpu_choice.startsWith("disk:") ? (diskSoon(s) ? `${s.provider.label} is still saving that disk. It should be back in this list in a minute or two.`
         : "That saved disk cannot be used right now. Pick a GPU above for a normal start.")
       : "The chosen GPU is not free right now. Pick another.") : "");
   renderGpuSelect(s, running);
   const i = s.instance;
   kv($("instKv"), i ? [["Instance", `<code>${esc(i.id)}</code>`], ["Type", esc(i.type)], ["Rate", money(i.cost_per_hour_cents) + "/h"],
-    ["Up", dur(i.uptime_s)], ["Cost so far", "≈ " + money(i.cost_so_far_cents)], ["CloudRift status", esc(i.status || "…")]] : []);
+    ["Up", dur(i.uptime_s)], ["Cost so far", "≈ " + money(i.cost_so_far_cents)], [`${s.provider.label} status`, esc(i.status || "…")]] : []);
 
-  const b = s.balance;
+  const b = s.balance, con = $("console");
+  $("balTitle").textContent = `${s.provider.label} balance`;
+  con.hidden = !s.provider.console_url;
+  con.href = s.provider.console_url;
+  con.textContent = `${s.provider.label} Console ↗`;
   $("balance").textContent = money(b.effective_cents ?? b.cents);
   kv($("balKv"), [["Reported", money(b.cents)], b.pending_cents < 0 ? ["Pending charges", money(-b.pending_cents)] : null,
     ["Warn below", money(b.warn_cents)],
@@ -270,7 +274,7 @@ function render(s) {
 
   const ban = $("banner");
   const lowNow = b.effective_cents != null && b.effective_cents < b.floor_cents;
-  if (!s.api_key_present) { ban.className = "banner show error"; ban.textContent = "No CloudRift API key on the server yet. See README → Install."; }
+  if (!s.api_key_present) { ban.className = "banner show error"; ban.textContent = `No ${s.provider.label} API key on the server yet. See README → Install.`; }
   else if (lowNow) { ban.className = "banner show error"; ban.textContent = `Balance ${money(b.effective_cents)} is below ${money(b.floor_cents)}: the GPU cannot be turned on until you top up or lower the cutoff.`; }
   else if (b.effective_cents != null && b.effective_cents < b.warn_cents) { ban.className = "banner show warn"; ban.textContent = `Balance is low (${money(b.effective_cents)}). The worker is terminated automatically before it reaches ${money(b.floor_cents)}.`; }
   else ban.className = "banner";
@@ -315,7 +319,7 @@ const dayOf = (ts) => new Date(ts * 1000).toLocaleDateString([], { month: "short
 function diskLabel(d) {
   return `Resume: ${d.brand}${d.vram_gib ? ` · ${d.vram_gib} GB · ${money(d.cost_per_hour_cents)}/h` : ""} · saved ${dayOf(d.saved_at)}${d.free ? "" : " (machine busy now)"}`;
 }
-// A chosen disk is not in the list while it is in use, for a moment after that, and when CloudRift has erased it.
+// A chosen disk is not in the list while it is in use, for a moment after that, and when the provider has erased it.
 const diskSoon = (s) => s.now - (s.last_session?.ended || 0) < 180;
 const missingChoice = (c, s) => (c.startsWith("disk:") ? `Saved disk (${s.phase !== "off" ? "in use" : diskSoon(s) ? "back in a minute or two" : "no longer there"})` : `${c.replace("|", " in ")} (not free now)`);
 let gpuKey = "";
@@ -408,7 +412,8 @@ $("powerBtn").onclick = async () => {
     const what = o ? `${o.brand} (${o.vram_gib} GB) at ${money(o.cost_per_hour_cents)}/h` : "the chosen GPU";
     if (S.phase === "off" && !(await ask(`${o?.disk_id ? "Resume the saved" : "Rent"} ${what}? It bills until it is turned off (idle guard: ${S.idle.minutes} min).`, o?.disk_id ? "Resume it" : "Rent it"))) return;
     post("/api/on", { preload: [...selected] });
-  } else if (await ask("Terminate the GPU worker? Your outputs on the server are kept. CloudRift may keep its disk for a while, so you can resume from it later, but do not count on that.", "Terminate", true)) {
+  } else if (await ask("Terminate the GPU worker? Your outputs on the server are kept. " + (S.provider.keeps_disks
+      ? `${S.provider.label} may keep its disk for a while, so you can resume from it later, but do not count on that.` : "The models on it are erased."), "Terminate", true)) {
     post("/api/off");
   }
 };

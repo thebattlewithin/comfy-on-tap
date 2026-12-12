@@ -1,4 +1,4 @@
-// CloudRift remote worker: sends this ComfyUI's Run button to the remote GPU.
+// Remote GPU worker: sends this ComfyUI's Run button to the remote GPU.
 // The routing happens in api.fetchApi, which every frontend call goes through:
 //   POST /prompt        -> /cloudrift/prompt   (runs on the worker; results come back here)
 //   GET  /object_info   -> /cloudrift/object_info (adds the worker's models and nodes)
@@ -80,14 +80,6 @@ function toast(severity, summary, detail, life = 5000) {
   }
 }
 
-function paintButton() {
-  const btn = document.querySelector('button[aria-label="CloudRift worker"]');
-  if (!btn) return;
-  const on = status.connected && mode() !== "local";
-  btn.style.color = on ? "#3fb950" : status.configured && mode() !== "local" ? "#d29922" : "";
-  btn.title = describe(status);
-}
-
 // Pull in the worker's node definitions and model lists without reloading the page, then re-run the
 // frontend's missing-model check: it calls a model missing when it is not in the node's dropdown, so
 // models that reached the worker after the workflow was opened stayed "missing" until this ran.
@@ -106,7 +98,6 @@ let wasConnected = null;
 let lastInstance = null;
 function onStatus(s) {
   status = s;
-  paintButton();
   // A new worker (or the same one after a dropped connection) can have different models: load them again.
   if (!s.connected || (s.instance_id && lastInstance && s.instance_id !== lastInstance)) defsMerged = false;
   if (s.instance_id) lastInstance = s.instance_id;
@@ -116,9 +107,9 @@ function onStatus(s) {
   }
   if (wasConnected !== null && s.connected !== wasConnected) {
     if (s.connected) {
-      toast("success", "CloudRift worker connected", describe(s));
+      toast("success", "GPU worker connected", describe(s));
     } else {
-      toast("warn", "CloudRift worker disconnected", describe(s), 8000);
+      toast("warn", "GPU worker disconnected", describe(s), 8000);
     }
   }
   wasConnected = s.connected;
@@ -142,21 +133,19 @@ app.registerExtension({
   settings: [
     {
       id: SETTING,
-      category: ["CloudRift", "Worker", "Mode"],
+      category: ["comfy-on-tap", "Worker", "Mode"],
       name: "Run workflows on",
       type: "combo",
       options: ["auto", "remote", "local"],
       defaultValue: "auto",
       tooltip:
-        "auto: on the CloudRift GPU whenever it is connected, otherwise here. " +
-        "remote: always on CloudRift (fails if it is down). local: always here.",
-      onChange: () => paintButton(),
+        "auto: on the rented GPU whenever it is connected, otherwise here. " +
+        "remote: always on the rented GPU (fails if it is down). local: always here.",
     },
   ],
   // The comfy-on-tap extension's power button shows the worker's state; there is no second button here.
   async setup() {
     setupDone = true;
-    setTimeout(paintButton, 500);
     refreshStatus();
   },
 });
