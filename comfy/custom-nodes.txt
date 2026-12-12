@@ -1,0 +1,9 @@
+# Custom nodes cloned into the server's ComfyUI on first start:   <git URL>   [tag/branch/commit]
+# Everything in the server's custom_nodes folder (these, plus anything installed later with the Manager)
+# is copied to the GPU worker each time it is set up, so both sides run the same node code.
+# The official workflow templates need no custom nodes; these help with community video workflows.
+
+# Video load/combine, ProRes and H.264/H.265 export
+https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git
+# Utility nodes used by many Wan / LTX video workflows
+https://github.com/kijai/ComfyUI-KJNodes.git

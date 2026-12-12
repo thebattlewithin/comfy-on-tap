@@ -1,0 +1,2178 @@
+#!/usr/bin/env python3
+"""comfy-on-tap controller: the CloudRift side of an always-on ComfyUI server.
+
+It runs in its own container next to the ComfyUI container and
+  * rents a CloudRift GPU worker on demand (POST /api/on) and terminates it (POST /api/off),
+  * sets the worker up over SSH (worker/bootstrap.sh) and holds an SSH tunnel to the worker's ComfyUI,
+    which the ComfyUI container's bridge reaches at http://controller:8189,
+  * checks the account balance every minute: warns below BALANCE_WARN and terminates the worker before
+    the balance can fall below BALANCE_FLOOR,
+  * terminates the worker after IDLE_MINUTES with an empty queue, after a failed setup, and (optionally)
+    after MAX_SESSION_HOURS; terminates any other instance carrying its tag (an orphan),
+  * downloads models onto the worker on request (from workflow templates or from the bridge on Run),
+  * serves a control panel and JSON API on :8190, behind a password (secrets/panel_password).
+
+Standard library only. Money is kept in cents, as the CloudRift API returns it.
+"""
+import collections
+import datetime
+import hashlib
+import hmac
+import http.cookies
+import http.server
+import json
+import os
+import pathlib
+import queue
+import re
+import secrets
+import shlex
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+
+# ============================================================================= configuration
+def _env(name, default=""):
+    v = os.environ.get(name, default).strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1]
+    return v
+
+
+def _num(name, default):
+    try:
+        return float(_env(name, str(default)) or default)
+    except ValueError:
+        return float(default)
+
+
+def _list(name, default=""):
+    return [x.strip() for x in _env(name, default).split(",") if x.strip()]
+
+
+def _bool(name, default="0"):
+    return _env(name, default).lower() in ("1", "true", "yes", "on")
+
+
+DATA = pathlib.Path(_env("DATA_DIR", "/data"))
+STATE_FILE = DATA / "state" / "state.json"     # shared read-only with the ComfyUI container (bridge)
+SECRETS = DATA / "secrets"
+SSH_DIR = DATA / "ssh"
+SSH_KEY = SSH_DIR / "id_ed25519"
+KNOWN_HOSTS = SSH_DIR / "known_hosts"
+LOG_FILE = DATA / "logs" / "controller.log"
+APP = pathlib.Path(__file__).resolve().parent
+WORKER_FILES = pathlib.Path(_env("WORKER_FILES", "/app/worker"))
+SERVER_NODES = pathlib.Path(_env("SERVER_CUSTOM_NODES", "/comfy/custom_nodes"))
+COMFY_URL = _env("COMFY_URL", "http://comfy:8188").rstrip("/")
+
+API = "https://api.cloudrift.ai/api/v1"
+TAG = "comfy-on-tap"
+TUNNEL_PORT = 8189            # the worker's ComfyUI, on this container (docker network only)
+REMOTE_PORT = 8188            # ComfyUI on the worker, bound to its 127.0.0.1
+REMOTE_DIR = "comfy-worker"   # ~/comfy-worker on the worker
+OWN_NODES = {"comfy-on-tap-bridge", "comfy-on-tap"}
+
+C = {
+    "gpu_match": _env("GPU_MATCH", "RTX PRO 6000"),
+    "allow_maxq": _bool("ALLOW_MAXQ"),
+    "gpu_count": int(_num("GPU_COUNT", 1)),
+    "instance_types": _list("INSTANCE_TYPES"),
+    "max_price": _num("MAX_PRICE_PER_HOUR", 2.50) * 100,
+    "datacenters": _list("DATACENTERS"),
+    "image_recipe": _env("IMAGE_RECIPE", "Ubuntu 24.04 Server (R580, CUDA 13.3)"),
+    "image_recipe_proprietary": _env("IMAGE_RECIPE_PROPRIETARY", "Ubuntu 24.04 Server (R580 proprietary, CUDA 12.9)"),
+    "floor": _num("BALANCE_FLOOR", 5.00) * 100,
+    "warn": _num("BALANCE_WARN", 7.50) * 100,
+    "start_min_minutes": _num("START_MIN_MINUTES", 20),
+    "poll": max(30.0, _num("BALANCE_POLL_SECONDS", 60)),
+    "idle_minutes": _num("IDLE_MINUTES", 30),
+    "failure_grace": _num("FAILURE_GRACE_MINUTES", 10),
+    "ssh_timeout": _num("SSH_TIMEOUT_MINUTES", 10),
+    "rent_retries": int(_num("RENT_RETRIES", 1)),
+    "worker_ssh_keys": _list("WORKER_SSH_KEYS", ""),
+    "public_ip": _env("PUBLIC_IP", "0").lower(),     # 0 | 1 | auto (where the datacenter offers them)
+    "bad_node_hours": _num("BAD_NODE_HOURS", 24),
+    "failed_clear_sessions": max(1, int(_num("FAILED_CLEAR_SESSIONS", 3))),
+    "max_hours": _num("MAX_SESSION_HOURS", 0),
+    "comfy_ref": _env("COMFY_REF", "v0.46.3"),
+    "torch_index": _env("TORCH_INDEX", "cu130"),
+    "worker_args": _env("WORKER_EXTRA_ARGS", ""),
+    "default_preload": _list("DEFAULT_PRELOAD"),
+    "model_hosts": _list("MODEL_HOSTS", "huggingface.co,civitai.com"),
+    "ntfy": _env("NTFY_URL"),
+    "allowed_hosts": ({h.lower() for h in _list("ALLOWED_HOSTS") + [_env("BIND_IP")] if h}
+                      | {urllib.parse.urlparse(_env(k)).hostname or "localhost"
+                         for k in ("COMFY_PUBLIC_URL", "CONTROLLER_PUBLIC_URL")}
+                      | {"localhost", "127.0.0.1", "controller"}),
+    "comfy_public_url": _env("COMFY_PUBLIC_URL", "http://localhost:8188"),
+    "login_days": max(1.0, _num("LOGIN_DAYS", 30)),
+    "terminate_all_low": _bool("TERMINATE_ALL_ON_LOW_BALANCE"),
+}
+
+FALLBACK_IMAGE = ("https://storage.googleapis.com/cloudrift-vm-disks/disks/github/"
+                  "ubuntu-noble-server-gpu-580-13-20260716-134457.img")
+FALLBACK_CLOUDINIT = "https://storage.googleapis.com/cloudrift-vm-disks/cloudinit/ubuntu-base.cloudinit"
+SAFE_DIR = re.compile(r"^[A-Za-z0-9_\-]+(/[A-Za-z0-9_\-]+)*$")
+SAFE_NAME = re.compile(r"^[A-Za-z0-9_\-.+()\[\]]+$")     # no spaces: bootstrap.sh's list is whitespace-separated
+
+
+def money(cents):
+    return "?" if cents is None else f"${cents / 100:.2f}"
+
+
+# ============================================================================= logging
+LOG = collections.deque(maxlen=4000)
+_log_lock = threading.Lock()
+
+
+def log(msg, src="ctl"):
+    line = f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} [{src}] {msg}"
+    with _log_lock:
+        LOG.append(line)
+        print(line, flush=True)
+        try:
+            LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            if LOG_FILE.exists() and LOG_FILE.stat().st_size > 20_000_000:
+                LOG_FILE.replace(LOG_FILE.with_name("controller.log.1"))
+            with open(LOG_FILE, "a") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
+
+def load_log_history():
+    try:
+        lines = LOG_FILE.read_text(errors="replace").splitlines()[-1500:]
+        LOG.extend(lines)
+    except OSError:
+        pass
+
+
+# ============================================================================= state
+_state_lock = threading.RLock()
+STATE = {}
+DEFAULT_STATE = {"phase": "off", "detail": "", "alerts": [], "idle_minutes": C["idle_minutes"],
+                 "idle_action": "terminate", "local_port": TUNNEL_PORT}
+INSTANCE_KEYS = ("instance_id", "instance_type", "cost_per_hour_cents", "rented_at", "host", "ssh_port",
+                 "user", "setup_done", "ready_at", "failure_at", "datacenter", "terminate_requested_at",
+                 "stop_reason", "last_activity", "hold_until", "node_id", "pending_at_start", "gpu_brand", "recipe", "boot_disk")
+
+
+def _write_state():
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(STATE, indent=1))
+    os.chmod(tmp, 0o644)
+    tmp.replace(STATE_FILE)
+
+
+def init_state():
+    global STATE
+    try:
+        STATE = json.loads(STATE_FILE.read_text())
+    except (OSError, ValueError):
+        STATE = {}
+    for k, v in DEFAULT_STATE.items():
+        STATE.setdefault(k, v)
+    _write_state()
+
+
+def st_get(key, default=None):
+    with _state_lock:
+        return STATE.get(key, default)
+
+
+def snapshot():
+    with _state_lock:
+        return json.loads(json.dumps(STATE))
+
+
+def set_state(**kw):
+    with _state_lock:
+        STATE.update(kw)
+        _write_state()
+        return dict(STATE)
+
+
+def clear_instance(**kw):
+    with _state_lock:
+        for k in INSTANCE_KEYS:
+            STATE.pop(k, None)
+        STATE.update(kw)
+        _write_state()
+
+
+def alert(level, title, text=""):
+    a = {"id": uuid.uuid4().hex[:12], "ts": time.time(), "level": level, "title": title, "text": text}
+    with _state_lock:
+        STATE["alerts"] = (STATE.get("alerts") or [])[-59:] + [a]
+        _write_state()
+    log(f"ALERT {level.upper()}: {title}{' - ' + text if text else ''}")
+    if C["ntfy"]:
+        threading.Thread(target=_ntfy, args=(level, title, text), daemon=True).start()
+
+
+def _ntfy(level, title, text):
+    try:
+        prio = {"error": "urgent", "warn": "high"}.get(level, "default")
+        req = urllib.request.Request(C["ntfy"], data=(text or title).encode(), method="POST",
+                                     headers={"Title": title.encode("ascii", "replace").decode(), "Priority": prio,
+                                              "Tags": "rotating_light" if level == "error" else "computer"})
+        urllib.request.urlopen(req, timeout=15).read()
+    except Exception as e:
+        log(f"ntfy failed: {e}")
+
+
+# ============================================================================= runtime (not persisted)
+class RT:
+    op = threading.Lock()             # serialises on/off/provision start
+    provision_thread = None
+    cancel = threading.Event()
+    proc = None                       # long-running subprocess of the provision thread
+    balance = None                    # cents, as reported
+    pending = 0.0
+    holds = {}                # instance id -> cents CloudRift has reserved for it
+    balance_at = 0.0                  # when the balance was last read
+    balance_due = 0.0                 # when to read it again
+    balance_err = None
+    balance_err_since = None
+    inst = None                       # last /instances/list entry for our instance
+    inst_at = 0.0                     # when `inst` was read: usage since then is added to the estimate
+    inst_due = 0.0                    # when to read it again
+    worker = None                     # /system_stats from the worker
+    queue_info = None
+    worker_at = 0.0
+    worker_err = None
+    worker_ok_at = 0.0
+    others = []                       # other active instances on the account
+    orphans_at = 0.0
+    orphan_seen = {}
+    warned = set()                    # one-shot warnings currently raised
+    downloads = collections.OrderedDict()
+    dl_queue = queue.Queue()
+    busy_tasks = set()                # names of controller tasks that count as activity
+    offers = None
+    offers_at = 0.0
+    disks = []                        # saved disks of our terminated workers (see saved_disks)
+    offers_err = None
+    master_started = 0.0
+    templates = None
+    templates_at = 0.0
+
+
+class Cancelled(Exception):
+    pass
+
+
+class Unreachable(Exception):
+    """The rented VM never answered on SSH, or landed on a node known to be broken."""
+
+
+class NoWorker(Exception):
+    """Starting failed and no instance is left running (nothing to terminate)."""
+
+
+class KeyRefused(Exception):
+    """SSH answered but never accepted the key. Seen when a machine rented without a public IP reported its
+    host's address, so the host's own SSH answered (see want_public_ip). Not a node fault, and renting again
+    with the same request would fail the same way."""
+
+
+class NodeFault(Exception):
+    """The rental landed on a node marked bad recently."""
+
+
+# ============================================================================= node memory
+def mark_node(node_id, what, variant=None, dc=None, reason=None):
+    if not node_id:
+        return
+    with _state_lock:
+        marks = STATE.setdefault("node_marks", {})
+        marks[node_id] = {"mark": what, "ts": time.time(), "type": variant, "dc": dc, "reason": reason}
+        _write_state()
+    log(f"node {node_id[:8]} marked {what}" + (f" ({reason})" if reason else ""))
+
+
+def node_bad_mark(node_id):
+    m = (st_get("node_marks") or {}).get(node_id or "")
+    return m if m and m["mark"] == "bad" and time.time() - m["ts"] < C["bad_node_hours"] * 3600 else None
+
+
+def preferred_nodes(variant, dc):
+    """Node ids to ask for with ByNodeId before 'any node': nodes of this type in this datacenter where a
+    worker came up before, newest first. CloudRift does not let renters list nodes (403), so these come
+    only from the controller's own successes."""
+    marks = st_get("node_marks") or {}
+    good = sorted((n for n, m in marks.items() if m["mark"] == "good" and m.get("type") in (None, variant)
+                   and m.get("dc") in (None, dc)), key=lambda n: -marks[n]["ts"])
+    return [n for n in good if not node_bad_mark(n)]
+
+
+def check_cancel():
+    if RT.cancel.is_set():
+        raise Cancelled()
+
+
+def sleep_or_cancel(seconds):
+    if RT.cancel.wait(seconds):
+        raise Cancelled()
+
+
+# ============================================================================= CloudRift API
+class ApiError(Exception):
+    pass
+
+
+def api_key():
+    f = SECRETS / "cloudrift_api_key"
+    try:
+        key = f.read_text().strip()
+    except OSError:
+        key = ""
+    if not key:
+        raise ApiError(f"no CloudRift API key in {f} (see README: Install)")
+    return key
+
+
+def api(path, data, auth=True, timeout=60):
+    body = json.dumps({"version": "~upcoming", "data": data}).encode()
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if auth:
+        headers["X-API-Key"] = api_key()
+    req = urllib.request.Request(API + path, data=body, method="POST", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+    except urllib.error.HTTPError as e:
+        raise ApiError(f"{path}: HTTP {e.code}: {e.read().decode(errors='replace')[:500]}")
+    except (urllib.error.URLError, OSError) as e:
+        raise ApiError(f"{path}: {getattr(e, 'reason', e)}")
+    if not raw:
+        return {}
+    j = json.loads(raw)
+    return j.get("data", j) if isinstance(j, dict) else j
+
+
+def get_instance(iid):
+    d = api("/instances/list", {"selector": {"ById": [iid]},
+                                "mask": {"with_connection_info": True, "with_usage_info": True}})
+    lst = d.get("instances") or []
+    return lst[0] if lst else None
+
+
+def list_active():
+    d = api("/instances/list", {"selector": {"ByStatus": {"statuses": ["Initializing", "Active", "Deactivating"],
+                                                           "scope": "All"}},
+                                "mask": {"with_usage_info": True}})
+    return d.get("instances") or []
+
+
+def terminate_api(iid):
+    api("/instances/terminate", {"selector": {"ById": [iid]}})
+
+
+def api_key_present():
+    try:
+        api_key()
+        return True
+    except ApiError:
+        return False
+
+
+def ssh_endpoint(inst):
+    host = inst.get("host_address")
+    port = 22
+    for pair in inst.get("port_mappings") or []:       # [internal, external]; accept either order
+        if len(pair) == 2 and 22 in (int(pair[0]), int(pair[1])):
+            port = int(pair[1]) if int(pair[0]) == 22 else int(pair[0])
+    user = "riftuser"
+    vms = inst.get("virtual_machines") or []
+    for vm in vms:
+        for v in (vm.get("login_info") or {}).values():
+            if isinstance(v, dict) and v.get("username"):
+                user = v["username"]
+    ready = all(vm.get("ready") for vm in vms) if vms else True
+    return host, port, user, ready
+
+
+def recipe_for(kmod):
+    """VM image recipe by the GPU's NVIDIA kernel-module support. Volta and older (V100) only work with the
+    proprietary driver; everything newer with the open one."""
+    return C["image_recipe_proprietary"] if kmod == "ProprietaryOnly" else C["image_recipe"]
+
+
+def resolve_image(recipe):
+    try:
+        d = api("/recipes/list", {}, auth=False)
+        for g in d.get("groups", []):
+            for r in g.get("recipes", []):
+                vm = (r.get("details") or {}).get("VirtualMachine") or {}
+                if r.get("name") == recipe and vm.get("image_url"):
+                    return vm["image_url"], vm.get("cloudinit_url") or FALLBACK_CLOUDINIT
+    except ApiError as e:
+        log(f"recipe list failed: {e}")
+    if recipe != C["image_recipe"]:
+        raise RuntimeError(f"VM image recipe '{recipe}' not found in CloudRift's recipe list")
+    log(f"recipe '{recipe}' not found; using the built-in image URL")
+    return FALLBACK_IMAGE, FALLBACK_CLOUDINIT
+
+
+def failure_key(variant, dc):
+    return f"{variant}|{dc}"
+
+
+def recent_failure(variant, dc):
+    """The 'failed' tag of a GPU type and location: set when a rental there failed, cleared after
+    FAILED_CLEAR_SESSIONS good sessions there (a worker that came up), not by time."""
+    f = (st_get("failures") or {}).get(failure_key(variant, dc))
+    if not f:
+        return None
+    return {**f, "good": f.get("good", 0), "good_needed": max(0, C["failed_clear_sessions"] - f.get("good", 0))}
+
+
+def record_failure(variant, dc, reason):
+    with _state_lock:
+        fs = STATE.setdefault("failures", {})
+        old = fs.get(failure_key(variant, dc)) or {}
+        fs[failure_key(variant, dc)] = {"ts": time.time(), "count": old.get("count", 0) + 1, "reason": reason[:200],
+                                        "good": 0}
+        _write_state()
+
+
+def record_good_session(variant, dc):
+    """A worker came up at this place: counts toward clearing its 'failed' tag."""
+    key = failure_key(variant, dc)
+    with _state_lock:
+        fs = STATE.get("failures") or {}
+        f = fs.get(key)
+        if not f:
+            return
+        f["good"] = f.get("good", 0) + 1
+        cleared = f["good"] >= C["failed_clear_sessions"]
+        if cleared:
+            fs.pop(key, None)
+        _write_state()
+    log(f"{key}: good session {f['good']} of {C['failed_clear_sessions']} since it failed"
+        + ("; 'failed' tag cleared" if cleared else ""))
+    RT.offers_at = 0          # show the change in the dropdown soon
+
+
+def all_offers():
+    """Every free NVIDIA machine with GPU_COUNT GPUs, one entry per variant and datacenter, cheapest first."""
+    d = api("/instance-types/list", {"selector": "All"})
+    out = []
+    for t in d.get("instance_types", []):
+        if (t.get("manufacturer") or "NVIDIA").upper() != "NVIDIA":
+            continue
+        brand = t.get("brand_short") or t.get("name") or "?"
+        kmod = t.get("nvidia_kernel_module_support")
+        for v in t.get("variants", []):
+            if v.get("gpu_count") != C["gpu_count"]:
+                continue
+            for dc, n in (v.get("available_nodes_per_dc") or {}).items():
+                if not n:
+                    continue
+                fail = recent_failure(v["name"], dc)
+                out.append({"name": v["name"], "datacenter": dc, "brand": brand, "kmod": kmod,
+                            "recipe": recipe_for(kmod), "cost_per_hour_cents": v.get("cost_per_hour"),
+                            "vram_gib": round((v.get("vram") or 0) / 2**30), "vcpu": v.get("logical_cpu_count"),
+                            "ram_gib": round((v.get("dram") or 0) / 2**30), "disk_gb": round((v.get("disk") or 0) / 1e9),
+                            "free_nodes": n, "failed": fail, "_variant": v})
+    out.sort(key=lambda o: (o["cost_per_hour_cents"] or 0, o["name"], o["datacenter"]))
+    return out
+
+
+AUTO_CHOICES = ("auto", "cheapest")     # auto: cheapest GPU_MATCH machine; cheapest: cheapest of any GPU
+
+
+def cheap_ok(o):
+    return ((o["cost_per_hour_cents"] or 0) <= C["max_price"]
+            and (not C["datacenters"] or o["datacenter"] in C["datacenters"]))
+
+
+def auto_ok(o):
+    brand = o["brand"].lower()
+    return (C["gpu_match"].lower() in brand and ("max-q" not in brand or C["allow_maxq"])
+            and (not C["instance_types"] or o["name"] in C["instance_types"]) and cheap_ok(o))
+
+
+def candidates(choice=None, skip_failed=True, strict=False):
+    """What to rent, best first. choice: 'variant|datacenter' (or a bare variant) from the dropdown,
+    None/'auto' for the cheapest machine matching GPU_MATCH, or 'cheapest' for the cheapest machine of any
+    GPU (both under MAX_PRICE_PER_HOUR). The auto modes put places tagged 'failed' last, and leave them out
+    when strict (retrying after a failure); a hand-picked place is tried anyway."""
+    offs = all_offers()
+    if choice and choice not in AUTO_CHOICES:
+        name, _, dc = choice.partition("|")
+        return [o for o in offs if o["name"] == name and (not dc or o["datacenter"] == dc)]
+    ok = cheap_ok if choice == "cheapest" else auto_ok
+    cands = [o for o in offs if ok(o)]
+    if C["instance_types"] and choice != "cheapest":
+        cands.sort(key=lambda o: C["instance_types"].index(o["name"]))
+    if skip_failed:
+        good = [o for o in cands if not o["failed"]]
+        cands = good if strict else good + [o for o in cands if o["failed"]]
+    return cands
+
+
+def offers(refresh=False):
+    if refresh or RT.offers is None or time.time() - RT.offers_at > 90:
+        try:
+            offs = all_offers()
+            RT.offers = [public_offer(o) | {"auto_ok": auto_ok(o), "cheap_ok": cheap_ok(o)} for o in offs]
+            RT.offers_err = None
+            try:
+                RT.disks = [public_offer(d) for d in saved_disks(offs)]
+            except (ApiError, AttributeError, KeyError, TypeError) as e:     # never at the cost of the GPU list
+                RT.disks = []
+                log(f"could not list the saved disks: {e}")
+        except ApiError as e:
+            RT.offers, RT.offers_err = [], str(e)
+        RT.offers_at = time.time()
+    return RT.offers
+
+
+# CloudRift keeps the disk of a terminated VM on its machine: for about 10 minutes for sure, then until the machine
+# needs the space. A new VM on that machine can boot from it, and a worker's disk still has ComfyUI and its models.
+WORKER_NAME = "comfy-on-tap-worker"            # a disk has the name of the VM that made it
+GPU_CHOICE = re.compile(r"^(disk:[0-9a-f-]{36}|[A-Za-z0-9_.\-]+(\|[A-Za-z0-9_.\-]+)?)\Z")
+
+
+def parse_time(text):
+    try:
+        return datetime.datetime.fromisoformat(re.sub(r"(\.\d{1,6})\d*", r"\1", text).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def saved_disks(offs):
+    """Saved disks of our workers, newest first: the offer (from all_offers) of the machine type a disk is bound to,
+    plus disk_id, node_id, saved_at and free. `free` means that a machine of that type is free; CloudRift does not
+    tell renters whether it is the one with the disk, so renting can still fail."""
+    bad, marks, out = st_get("bad_disks") or [], st_get("node_marks") or {}, []
+    for v in api("/volumes/list", {"selector": "All"}).get("volumes") or []:
+        q = (v.get("backend") or {}).get("Qemu") or {}
+        if (v.get("name") != WORKER_NAME or v.get("status") != "Available" or v.get("attached_executor_id")
+                or v.get("id") in bad or not (q.get("node_id") and q.get("instance_type_name") and q.get("variant_name"))):
+            continue
+        name, dc = f"{q['instance_type_name']}.{q['variant_name']}", (marks.get(q["node_id"]) or {}).get("dc")
+        o = next((o for o in offs if o["name"] == name and dc in (None, o["datacenter"])), None)
+        out.append({**(o or {"name": name, "datacenter": dc, "brand": name, "vram_gib": None, "cost_per_hour_cents": None}),
+                    "disk_id": v["id"], "node_id": q["node_id"], "free": bool(o),
+                    "saved_at": parse_time(q.get("protected_until")) or parse_time(v.get("updated_at")) or 0})
+    out.sort(key=lambda d: -d["saved_at"])
+    return out
+
+
+def drop_disk(disk_id):
+    """Stops offering a saved disk that turned out to be of no use."""
+    if disk_id:
+        set_state(bad_disks=((st_get("bad_disks") or []) + [disk_id])[-20:])
+        RT.disks = [d for d in RT.disks if d["disk_id"] != disk_id]
+
+
+def public_offer(o):
+    return {k: v for k, v in o.items() if not k.startswith("_")}
+
+
+def chosen_offer():
+    """The offer that ON would rent now (for the price shown before turning on)."""
+    choice = st_get("gpu_choice") or "auto"
+    offs = RT.offers or []
+    if choice.startswith("disk:"):
+        return next((d for d in RT.disks if d["disk_id"] == choice[5:] and d["free"]), None)
+    if choice not in AUTO_CHOICES:
+        name, _, dc = choice.partition("|")
+        return next((o for o in offs if o["name"] == name and (not dc or o["datacenter"] == dc)), None)
+    flag = "cheap_ok" if choice == "cheapest" else "auto_ok"
+    ok = [o for o in offs if o.get(flag)]
+    if not (C["instance_types"] and choice == "auto"):
+        ok.sort(key=lambda o: o["cost_per_hour_cents"] or 0)
+    else:
+        ok.sort(key=lambda o: C["instance_types"].index(o["name"]) if o["name"] in C["instance_types"] else 99)
+    return next((o for o in ok if not o.get("failed")), None) or (ok[0] if ok else None)
+
+
+# ============================================================================= balance
+def refresh_balance():
+    try:
+        a = api("/account/info", {}, timeout=30)
+        RT.balance = float(a.get("balance"))
+        RT.pending = float(a.get("pending") or 0)
+        # A new instance gets a "Boot" hold (seen: about 15 minutes of its price): reserved, not yet charged.
+        holds, ended = {}, (st_get("last_session") or {}).get("instance_id")
+        for h in a.get("holds") or []:
+            if isinstance(h, dict) and (not ended or h.get("instance_id") != ended):
+                k = h.get("instance_id")
+                holds[k] = holds.get(k, 0.0) + max(0.0, float(h.get("amount") or 0))
+        RT.holds = holds
+        RT.balance_at = time.time()
+        RT.balance_due = RT.balance_at + C["poll"]
+        RT.balance_err = None
+        RT.balance_err_since = None
+    except (ApiError, TypeError, ValueError) as e:
+        RT.balance_err = str(e)
+        RT.balance_err_since = RT.balance_err_since or time.time()
+        RT.balance_due = time.time() + 20
+        log(f"balance check failed: {e}")
+
+
+def floor_cents():
+    """The low-balance cutoff: the one chosen in the panel, or else BALANCE_FLOOR. Never below one cent."""
+    v = st_get("floor_cents")
+    return max(1.0, float(C["floor"] if v is None else v))
+
+
+def warn_cents():
+    """The early warning keeps its distance to the cutoff (BALANCE_WARN - BALANCE_FLOOR) when the cutoff is changed."""
+    return floor_cents() + max(0.0, C["warn"] - C["floor"])
+
+
+def guard_margin(rate):
+    """The GPU is ended this much above the cutoff, so the balance cannot cross it before the next check."""
+    return rate * (C["poll"] + 120) / 3600
+
+
+def set_floor(dollars):
+    """Chooses the cutoff. Returns (ok, message)."""
+    try:
+        cents = round(float(dollars) * 100)
+    except (TypeError, ValueError, OverflowError):              # not a number, NaN, infinity
+        cents = 0
+    if not 1 <= cents <= 10_000_000:
+        return False, "The low-balance cutoff must be an amount in dollars, at least 0.01."
+    set_state(floor_cents=float(cents))
+    RT.warned -= {"balance", "floor"}
+    st, eff = snapshot(), effective_balance()
+    now_off = (st.get("instance_id") and eff is not None
+               and eff - guard_margin(float(st.get("cost_per_hour_cents") or 0)) < cents)
+    return True, f"The GPU is turned off before the balance falls below {money(cents)}." + (
+        f" About {money(eff)} is left, so it is turned off now." if now_off else "")
+
+
+def unbilled_cents(st=None):
+    """Usage CloudRift has measured but not yet charged, for our instance."""
+    st = st or snapshot()
+    inst = RT.inst
+    if not st.get("instance_id") or not inst:
+        return 0.0
+    rate = float(st.get("cost_per_hour_cents") or 0)
+    ui = inst.get("usage_info") or {}
+    used = (ui.get("usage") or {}).get("secs") or 0
+    acct = (ui.get("accounted_usage") or {}).get("secs") or 0
+    since_read = max(0.0, time.time() - RT.inst_at) if inst.get("status") == "Active" else 0.0
+    return max(0.0, used - acct + since_read) / 3600 * rate
+
+
+def effective_balance(st=None):
+    """What is really left: the reported balance, minus charges CloudRift lists as pending (a negative
+    `pending`: a finished rental shows up there first, while `balance` stays put),
+    minus usage of the running worker that is not in `pending` yet. A hold is money set aside for an instance's
+    first minutes, so for our own worker the larger of the two counts, not both."""
+    if RT.balance is None:
+        return None
+    st = st or snapshot()
+    pend = min(0.0, RT.pending)
+    unbilled = unbilled_cents(st)
+    if st.get("instance_id"):
+        already = max(0.0, float(st.get("pending_at_start") or 0.0) - RT.pending)   # this session's share of pending
+        unbilled = max(0.0, unbilled - already)
+    own = RT.holds.get(st.get("instance_id"), 0.0) if st.get("instance_id") else 0.0
+    return RT.balance + pend - (sum(RT.holds.values()) - own) - max(own, unbilled)
+
+
+# ============================================================================= SSH
+def ensure_ssh_key():
+    SSH_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(SSH_DIR, 0o700)
+    if not SSH_KEY.exists():
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "comfy-on-tap-controller",
+                        "-f", str(SSH_KEY)], check=True)
+        log("generated the worker SSH key")
+
+
+# Some home routers and firewalls block new SSH connections to an address after a burst of them (seen: about
+# 5 SYNs in 2 minutes, lifted after ~2 quiet minutes), which looks like an unreachable VM. So the controller
+# opens ONE multiplexed master connection per worker and runs every command, copy and the tunnel inside it,
+# and while waiting for a VM to boot it probes with single SYNs.
+CM_PATH = str(SSH_DIR / "cm-%C")
+MASTER_GAP = 45                      # seconds between new master connections
+_master_lock = threading.Lock()
+
+
+def ssh_opts(mux=True):
+    o = ["-i", str(SSH_KEY), "-o", "IdentitiesOnly=yes", "-o", f"UserKnownHostsFile={KNOWN_HOSTS}",
+         # Each worker is a brand-new VM, so its host key is learned on the first connection
+         # (trust on first use) and checked strictly after that.
+         "-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes",
+         "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+         "-o", "ConnectTimeout=20", "-o", "LogLevel=ERROR"]
+    if mux:
+        o += ["-o", "ControlMaster=no", "-o", f"ControlPath={CM_PATH}"]
+    return o
+
+
+def _target(st):
+    return ["-p", str(st["ssh_port"]), f"{st['user']}@{st['host']}"]
+
+
+def master_pid(st):
+    try:
+        p = subprocess.run(["ssh"] + ssh_opts() + ["-O", "check"] + _target(st), capture_output=True, text=True,
+                           timeout=10)
+    except subprocess.TimeoutExpired:
+        return None
+    m = re.search(r"pid=(\d+)", p.stderr + p.stdout)
+    return int(m.group(1)) if p.returncode == 0 and m else None
+
+
+def ensure_master(st, wait=True):
+    """Returns the pid of the worker's SSH master connection, starting one if needed (at most one new
+    connection per MASTER_GAP seconds). wait=False returns None instead of waiting for the gap."""
+    with _master_lock:
+        pid = master_pid(st)
+        if pid:
+            return pid
+        gap = MASTER_GAP - (time.time() - RT.master_started)
+        if gap > 0:
+            if not wait:
+                return None
+            time.sleep(gap)
+        RT.master_started = time.time()
+        logf = DATA / "logs" / "ssh-master.log"
+        with open(logf, "a") as out:   # not a pipe: the backgrounded master would hold it open
+            out.write(f"--- {datetime.datetime.now():%F %T} {st['user']}@{st['host']}:{st['ssh_port']}\n")
+            out.flush()
+            try:
+                p = subprocess.run(["ssh"] + ssh_opts(mux=False) +
+                                   ["-o", "ControlMaster=yes", "-o", f"ControlPath={CM_PATH}", "-o", "ControlPersist=yes",
+                                    "-o", "GatewayPorts=yes", "-f", "-N"] + _target(st),
+                                   stdin=subprocess.DEVNULL, stdout=out, stderr=out, timeout=90)
+                rc = p.returncode
+            except subprocess.TimeoutExpired:
+                rc = "timeout"
+        pid = master_pid(st)
+        if pid:
+            log(f"SSH master connection up (pid {pid})")
+        else:
+            tail = logf.read_text(errors="replace")[-400:]
+            log(f"SSH master connection failed ({rc}): {tail.strip().splitlines()[-1] if tail.strip() else ''}")
+            if "REMOTE HOST IDENTIFICATION HAS CHANGED" in tail:
+                raise RuntimeError("the worker's SSH host key changed; refusing to connect")
+        return pid
+
+
+def close_master(st):
+    if st.get("host") and st.get("ssh_port"):
+        subprocess.run(["ssh"] + ssh_opts() + ["-O", "exit"] + _target(st), capture_output=True, timeout=10)
+
+
+def port_open(host, port):
+    """One SYN, no retransmit: the socket is closed before the kernel's 1 s SYN timer fires."""
+    import select
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setblocking(False)
+    try:
+        s.connect_ex((host, int(port)))
+        _, w, _ = select.select([], [s], [], 0.9)
+        return bool(w) and s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def ssh_cmd(st, remote=None, extra=()):
+    cmd = ["ssh"] + ssh_opts() + list(extra) + _target(st)
+    if remote:
+        cmd.append(remote)
+    return cmd
+
+
+def ssh_run(st, remote, input_data=None, timeout=120, check=True):
+    ensure_master(st)
+    p = subprocess.run(ssh_cmd(st, remote), input=input_data, capture_output=True, timeout=timeout,
+                       text=not isinstance(input_data, bytes))
+    if check and p.returncode != 0:
+        err = p.stderr if isinstance(p.stderr, str) else p.stderr.decode(errors="replace")
+        raise RuntimeError(f"remote command failed ({p.returncode}): {remote[:80]}: {err.strip()[-300:]}")
+    return p
+
+
+def scp_put(st, local, remote):
+    ensure_master(st)
+    cmd = ["scp", "-q"] + ssh_opts() + ["-P", str(st["ssh_port"]), str(local), f"{st['user']}@{st['host']}:{remote}"]
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if p.returncode != 0:
+        raise RuntimeError(f"copy of {pathlib.Path(local).name} to the worker failed: {p.stderr.strip()[-300:]}")
+
+
+def put_text(st, remote_path, text, private=False):
+    um = "umask 077; " if private else ""
+    ssh_run(st, f"{um}cat > {remote_path}", input_data=text)
+
+
+def stream(st, remote, src="worker", on_line=None):
+    """Runs a remote command, logs its output line by line; raises on failure or cancel."""
+    ensure_master(st)
+    p = subprocess.Popen(ssh_cmd(st, remote), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         stdin=subprocess.DEVNULL, text=True, bufsize=1, errors="replace")
+    RT.proc = p
+    try:
+        for line in p.stdout:
+            line = re.sub(r"\x1b\[[0-9;]*m", "", line.rstrip())
+            if line:
+                log(line, src)
+                if on_line:
+                    on_line(line)
+        p.wait()
+    finally:
+        RT.proc = None
+    check_cancel()
+    if p.returncode != 0:
+        raise RuntimeError(f"worker command failed (exit {p.returncode}); see the log")
+
+
+class Tunnel:
+    """The worker's ComfyUI on controller:8189, as a port forward of the worker's SSH master connection."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.fwd_pid = None          # master pid that carries the forward
+        self.st = None
+
+    def ensure(self, st):
+        with self.lock:
+            if not (st.get("host") and st.get("ssh_port")):
+                return False
+            pid = ensure_master(st, wait=False)
+            if not pid:
+                return False
+            if pid == self.fwd_pid:
+                return True
+            p = subprocess.run(["ssh"] + ssh_opts() + ["-O", "forward", "-L",
+                                f"0.0.0.0:{TUNNEL_PORT}:127.0.0.1:{REMOTE_PORT}"] + _target(st),
+                               capture_output=True, text=True, timeout=15)
+            if p.returncode != 0:
+                log(f"tunnel forward failed: {p.stderr.strip()[-200:]}")
+                return False
+            self.fwd_pid, self.st = pid, dict(st)
+            log(f"tunnel up: controller:{TUNNEL_PORT} -> worker 127.0.0.1:{REMOTE_PORT} (master pid {pid})")
+            return True
+
+    def ok(self):
+        pass
+
+    def stop(self, st=None):
+        with self.lock:
+            target = st or self.st
+            if target:
+                try:
+                    close_master(target)
+                except Exception:
+                    pass
+            self.fwd_pid = None
+            self.st = None
+
+
+TUNNEL = Tunnel()
+
+
+def worker_get(path, timeout=8):
+    with urllib.request.urlopen(f"http://127.0.0.1:{TUNNEL_PORT}{path}", timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def poll_worker():
+    try:
+        RT.worker = worker_get("/system_stats")
+        RT.queue_info = worker_get("/queue")
+        RT.worker_err = None
+        RT.worker_ok_at = time.time()
+        TUNNEL.ok()
+    except Exception as e:
+        RT.worker_err = f"{e.__class__.__name__}: {e}"
+    RT.worker_at = time.time()
+
+
+def worker_busy():
+    q = RT.queue_info or {}
+    fresh = time.time() - RT.worker_ok_at < 60
+    return fresh and bool(q.get("queue_running") or q.get("queue_pending"))
+
+
+# ============================================================================= templates and models
+def http_json(url, timeout=30):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def templates(refresh=False):
+    if refresh or RT.templates is None or time.time() - RT.templates_at > 3600:
+        idx = http_json(f"{COMFY_URL}/templates/index.json")
+        out = []
+        for cat in idx:
+            if cat.get("type") not in ("image", "video"):
+                continue
+            for t in cat.get("templates", []):
+                if not t.get("openSource") or not t.get("name"):
+                    continue
+                out.append({"name": t["name"], "title": t.get("title") or t["name"], "category": cat.get("title"),
+                            "type": cat.get("type"), "size": t.get("size") or 0, "date": t.get("date"),
+                            "tags": t.get("tags") or [], "models": t.get("models") or [],
+                            "description": (t.get("description") or "")[:240]})
+        RT.templates, RT.templates_at = out, time.time()
+    return RT.templates
+
+
+def extract_models(graph):
+    """Model downloads embedded in a workflow: node.properties.models, including inside subgraphs."""
+    found = {}
+
+    def walk(g):
+        for n in g.get("nodes") or []:
+            for m in ((n.get("properties") or {}).get("models") or []):
+                if isinstance(m, dict) and m.get("name") and m.get("url") and m.get("directory"):
+                    found[(m["directory"], m["name"])] = m["url"]
+        for sg in ((g.get("definitions") or {}).get("subgraphs") or []):
+            walk(sg)
+    walk(graph or {})
+    for m in (graph or {}).get("models") or []:          # older top-level form
+        if isinstance(m, dict) and m.get("name") and m.get("url") and m.get("directory"):
+            found[(m["directory"], m["name"])] = m["url"]
+    return [{"directory": d, "name": n, "url": u} for (d, n), u in found.items()]
+
+
+def template_models(name):
+    if not re.match(r"^[A-Za-z0-9_.\-]+$", name):
+        raise ValueError(f"bad template name {name!r}")
+    return extract_models(http_json(f"{COMFY_URL}/templates/{urllib.parse.quote(name)}.json"))
+
+
+def validate_models(items):
+    ok, bad = [], []
+    seen = set()
+    for it in items or []:
+        try:
+            d, n, u = str(it["directory"]).strip("/"), str(it["name"]), str(it["url"])
+        except (KeyError, TypeError):
+            bad.append({"item": it, "why": "needs directory, name and url"})
+            continue
+        host = (urllib.parse.urlparse(u).hostname or "").lower()
+        why = None
+        if not u.startswith("https://"):
+            why = "url must be https"
+        elif not any(host == h or host.endswith("." + h) for h in C["model_hosts"]):
+            why = f"host {host} is not in MODEL_HOSTS"
+        elif not SAFE_DIR.match(d) or ".." in d:
+            why = "bad directory"
+        elif not SAFE_NAME.match(n) or n.startswith("."):
+            why = "bad file name"
+        if why:
+            bad.append({"item": it, "why": why})
+        elif (d, n) not in seen:
+            seen.add((d, n))
+            ok.append({"directory": d, "name": n, "url": u})
+    return ok, bad
+
+
+def models_txt(items):
+    return "".join(f"{m['directory']}  {m['url']}  {m['name']}\n" for m in items)
+
+
+def head_size(url):
+    """File size without downloading: Hugging Face puts X-Linked-Size on its redirect."""
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    opener = urllib.request.build_opener(NoRedirect)
+    for _ in range(5):
+        req = urllib.request.Request(url, method="HEAD", headers=hf_headers(url))
+        try:
+            r = opener.open(req, timeout=20)
+            code, hdrs = r.status, r.headers
+        except urllib.error.HTTPError as e:
+            code, hdrs = e.code, e.headers
+        except Exception:
+            return None
+        size = hdrs.get("X-Linked-Size") or (hdrs.get("Content-Length") if code == 200 else None)
+        if size and size.isdigit() and int(size) > 0:
+            return int(size)
+        loc = hdrs.get("Location")
+        if code in (301, 302, 303, 307, 308) and loc:
+            url = urllib.parse.urljoin(url, loc)
+            continue
+        return None
+    return None
+
+
+def secret(name):
+    try:
+        return (SECRETS / name).read_text().strip()
+    except OSError:
+        return ""
+
+
+def hf_headers(url):
+    host = urllib.parse.urlparse(url).hostname or ""
+    tok = secret("hf_token") if host.endswith("huggingface.co") else secret("civitai_token") if "civitai" in host else ""
+    return {"Authorization": f"Bearer {tok}"} if tok else {}
+
+
+def new_download_job(items, source, bad=()):
+    jid = uuid.uuid4().hex[:10]
+    job = {"id": jid, "state": "queued", "source": source, "items": items, "rejected": list(bad),
+           "created": time.time(), "bytes_total": None, "bytes_done": 0, "done_files": 0, "error": None}
+    RT.downloads[jid] = job
+    while len(RT.downloads) > 40:
+        RT.downloads.popitem(last=False)
+    RT.dl_queue.put(jid)
+    log(f"download job {jid} ({source}): {len(items)} file(s)")
+    return job
+
+
+def download_loop():
+    while True:
+        jid = RT.dl_queue.get()
+        job = RT.downloads.get(jid)
+        if not job:
+            continue
+        try:
+            run_download(job)
+        except Exception as e:
+            job["state"], job["error"] = "error", str(e)
+            log(f"download job {jid} failed: {e}")
+        finally:
+            RT.busy_tasks.discard("download")
+            set_state(last_activity=time.time())
+
+
+def run_download(job):
+    st = snapshot()
+    if st.get("phase") != "on":
+        raise RuntimeError("the worker is not on")
+    job["state"] = "running"
+    RT.busy_tasks.add("download")
+    items = job["items"]
+    paths = [f"{REMOTE_DIR}/ComfyUI/models/{m['directory']}/{m['name']}" for m in items]
+
+    def remote_sizes():
+        q = " ".join(shlex.quote(p) for p in paths)
+        p = ssh_run(st, f"cd ~ && for f in {q}; do if [ -f \"$f\" ]; then stat -c %s \"$f\"; "
+                        f"if [ -f \"$f.aria2\" ]; then echo partial; else echo done; fi; else echo 0; echo none; fi; done",
+                    timeout=60, check=False)
+        vals = p.stdout.split()
+        return [(int(vals[i]), vals[i + 1]) for i in range(0, len(vals) - 1, 2)]
+
+    sizes = [head_size(m["url"]) for m in items]
+    job["bytes_total"] = sum(s for s in sizes if s) or None
+    state = remote_sizes()
+    todo = [m for m, (_, s) in zip(items, state) if s != "done"]
+    if not todo:
+        job.update(state="done", bytes_done=job["bytes_total"] or 0, done_files=len(items))
+        log(f"download job {job['id']}: all files already on the worker")
+        return
+    name = f"dl-{job['id']}.txt"
+    put_text(st, f"{REMOTE_DIR}/{name}", models_txt(todo))
+    push_secrets(st)
+    remote = (f"cd ~/{REMOTE_DIR} && MODELS_LIST={name} bash bootstrap.sh models 2>&1 | tee -a logs/downloads.log; "
+              f"rc=${{PIPESTATUS[0]}}; rm -f {name}; exit $rc")
+    ensure_master(st)
+    p = subprocess.Popen(ssh_cmd(st, "bash -lc " + shlex.quote(remote)),
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
+                         errors="replace")
+    reader = threading.Thread(target=lambda: [log(re.sub(r"\x1b\[[0-9;]*m", "", ln.rstrip()), "worker")
+                                              for ln in p.stdout if ln.strip()], daemon=True)
+    reader.start()
+    while p.poll() is None:
+        time.sleep(4)
+        try:
+            state = remote_sizes()
+            job["bytes_done"] = sum(s for s, _ in state)
+            job["done_files"] = sum(1 for _, s in state if s == "done")
+            set_state(last_activity=time.time())
+        except Exception:
+            pass
+    reader.join(5)
+    state = remote_sizes()
+    job["bytes_done"] = sum(s for s, _ in state)
+    job["done_files"] = sum(1 for _, s in state if s == "done")
+    if p.returncode != 0 or job["done_files"] < len(items):
+        raise RuntimeError(f"downloads finished with exit {p.returncode}; {job['done_files']}/{len(items)} files complete")
+    job["state"] = "done"
+    log(f"download job {job['id']} done: {len(items)} file(s), {job['bytes_done'] / 1e9:.1f} GB")
+
+
+# ============================================================================= worker setup
+def push_secrets(st):
+    lines = []
+    for key, fname in (("HF_TOKEN", "hf_token"), ("CIVITAI_TOKEN", "civitai_token")):
+        v = secret(fname)
+        if v:
+            lines.append(f"{key}={shlex.quote(v)}\n")
+    if lines:
+        put_text(st, f"~/{REMOTE_DIR}/secrets.env", "".join(lines), private=True)
+    else:
+        ssh_run(st, f"rm -f ~/{REMOTE_DIR}/secrets.env")          # a saved disk may have old ones
+
+
+def wipe_secrets(st):
+    """CloudRift keeps the disk after the worker is gone, so take the Hugging Face and Civitai tokens off it."""
+    if not st.get("host") or not (secret("hf_token") or secret("civitai_token")):
+        return
+    try:
+        subprocess.run(ssh_cmd(st, f"cd ~/{REMOTE_DIR} && rm -f secrets.env logs/aria2-input.*"), capture_output=True, timeout=8)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        log(f"could not remove the model site tokens from the worker's disk: {e.__class__.__name__}")
+
+
+def server_nodes():
+    if not SERVER_NODES.is_dir():
+        return []
+    return sorted(d for d in SERVER_NODES.iterdir()
+                  if d.is_dir() and d.name not in OWN_NODES and not d.name.startswith((".", "__"))
+                  and any(d.iterdir()))
+
+
+def push_nodes(st):
+    """Copies the server's custom nodes (the exact same code) to the worker's nodes-sync folder."""
+    nodes = server_nodes()
+    ensure_master(st)
+    remote = f"cd ~/{REMOTE_DIR} && rm -rf nodes-sync && mkdir nodes-sync && tar -xzf - -C nodes-sync"
+    p = subprocess.Popen(ssh_cmd(st, remote), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT)
+
+    def keep(ti):
+        parts = pathlib.PurePosixPath(ti.name).parts
+        if any(x in (".git", "__pycache__", ".github", "node_modules") for x in parts) or ti.name.endswith(".pyc"):
+            return None
+        return ti
+    try:
+        with tarfile.open(fileobj=p.stdin, mode="w|gz") as tar:
+            for d in nodes:
+                tar.add(str(d), arcname=d.name, filter=keep)
+        p.stdin.close()
+    except BrokenPipeError:
+        pass
+    out = p.stdout.read().decode(errors="replace")
+    if p.wait() != 0:
+        raise RuntimeError(f"copying custom nodes to the worker failed: {out.strip()[-300:]}")
+    log(f"custom nodes copied to the worker: {', '.join(d.name for d in nodes) or '(none)'}")
+
+
+def bootstrap_env():
+    env = {"COMFY_REF": C["comfy_ref"], "TORCH_INDEX": C["torch_index"], "EXTRA_ARGS": C["worker_args"]}
+    return " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
+
+
+def setup_worker(st, preload, extra_models):
+    set_state(detail="Copying setup files to the worker")
+    ssh_run(st, f"mkdir -p ~/{REMOTE_DIR}/logs")
+    scp_put(st, WORKER_FILES / "bootstrap.sh", f"{REMOTE_DIR}/bootstrap.sh")
+    extra_nodes = WORKER_FILES / "worker-nodes.txt"
+    put_text(st, f"~/{REMOTE_DIR}/custom-nodes.txt", extra_nodes.read_text() if extra_nodes.exists() else "")
+    items = list(extra_models or [])
+    for name in preload or []:
+        try:
+            ms = template_models(name)
+            items += ms
+            log(f"preload {name}: {len(ms)} model file(s)")
+        except Exception as e:
+            log(f"preload {name}: could not read the template ({e}); skipping")
+    items, bad = validate_models(items)
+    for b in bad:
+        log(f"preload skipped {b['item']}: {b['why']}")
+    put_text(st, f"~/{REMOTE_DIR}/models.txt", models_txt(items))
+    push_secrets(st)
+    push_nodes(st)
+    check_cancel()
+
+    def on_line(line):
+        if line.startswith("== "):
+            set_state(detail=f"Setting up: {line[3:]}")
+    remote = (f"cd ~/{REMOTE_DIR} && {bootstrap_env()} bash bootstrap.sh all 2>&1 | tee -a logs/bootstrap.log; "
+              f"exit ${{PIPESTATUS[0]}}")
+    stream(st, "bash -lc " + shlex.quote(remote), on_line=on_line)
+    set_state(setup_done=True)
+
+
+def sync_nodes_job():
+    st = snapshot()
+    RT.busy_tasks.add("nodes")
+    try:
+        push_nodes(st)
+        put_text(st, f"~/{REMOTE_DIR}/custom-nodes.txt",
+                 (WORKER_FILES / "worker-nodes.txt").read_text() if (WORKER_FILES / "worker-nodes.txt").exists() else "")
+        remote = f"cd ~/{REMOTE_DIR} && {bootstrap_env()} bash bootstrap.sh nodes 2>&1 | tee -a logs/bootstrap.log; exit ${{PIPESTATUS[0]}}"
+        p = subprocess.run(ssh_cmd(st, "bash -lc " + shlex.quote(remote)), capture_output=True, text=True, timeout=3600)
+        for line in (p.stdout or "").splitlines():
+            if line.strip():
+                log(re.sub(r"\x1b\[[0-9;]*m", "", line), "worker")
+        if p.returncode != 0:
+            raise RuntimeError(f"node setup failed (exit {p.returncode})")
+        alert("info", "Custom nodes synced to the worker", "The worker's ComfyUI restarted with the server's custom nodes.")
+    except Exception as e:
+        alert("error", "Custom node sync failed", str(e))
+    finally:
+        RT.busy_tasks.discard("nodes")
+        set_state(last_activity=time.time())
+
+
+# ============================================================================= on / off
+def est_rate():
+    offers()
+    o = chosen_offer()
+    return (o or {}).get("cost_per_hour_cents") or 195
+
+
+def start_worker(preload=None, extra_models=None):
+    with RT.op:
+        st = snapshot()
+        if not api_key_present():
+            return False, "No CloudRift API key on the server yet (see README: Install)."
+        if RT.provision_thread and RT.provision_thread.is_alive():
+            return False, "The worker is already starting."
+        if st["phase"] == "on":
+            return False, "The worker is already on."
+        if st["phase"] == "stopping":
+            return False, "The worker is still being terminated."
+        refresh_balance()
+        eff = effective_balance(st)
+        if eff is None:
+            return False, f"Could not read the CloudRift balance: {RT.balance_err}"
+        rate = float(st.get("cost_per_hour_cents") or est_rate())
+        need = floor_cents() + C["start_min_minutes"] / 60 * rate
+        if eff < need:
+            return False, (f"Balance {money(eff)} is too low: turning on needs at least {money(need)} "
+                           f"(the {money(floor_cents())} cutoff plus {C['start_min_minutes']:g} min of GPU time). Top up or lower the cutoff first.")
+        RT.cancel.clear()
+        RT.warned.discard("idle")
+        set_state(phase="starting", detail="Starting", stop_reason=None, failure_at=None)
+        RT.provision_thread = threading.Thread(target=provision, args=(preload or [], extra_models or []), daemon=True)
+        RT.provision_thread.start()
+    return True, "Starting the worker."
+
+
+def provision(preload, extra_models):
+    t0 = time.time()
+    try:
+        retries = 0
+        choice = st_get("gpu_choice") or "auto"
+        while True:
+            if not st_get("instance_id"):
+                rent_new(choice, strict=retries > 0)     # a retry never goes back to a place tagged 'failed'
+            else:
+                log(f"resuming setup of {st_get('instance_id')}")
+            check_cancel()
+            try:
+                wait_vm()
+                wait_ssh()
+                mark_node(st_get("node_id"), "good", st_get("instance_type"), st_get("datacenter"))
+                add_extra_keys(snapshot())
+                break
+            except KeyRefused as e:
+                disk = st_get("boot_disk")
+                abandon_instance(st_get("instance_id"))
+                if disk:
+                    drop_disk(disk)
+                    raise NoWorker(f"the saved disk does not accept this server's key ({e}). It is no longer offered. "
+                                   "Pick a GPU in the dropdown for a normal start.")
+                raise NoWorker(f"{e}. The worker was terminated; see the README: If something goes wrong.")
+            except (NodeFault, Unreachable) as e:
+                node, iid, variant, dc = (st_get("node_id"), st_get("instance_id"), st_get("instance_type"),
+                                          st_get("datacenter"))
+                hrs = f"{C['bad_node_hours']:g} h"
+                clears = f"{C['failed_clear_sessions']} good sessions there"
+                # Landing on a node known to be bad: rent again in the same place, since CloudRift may pick
+                # another node there (the bad one is dropped before SSH, so this costs about a minute).
+                # An unreachable VM is retried only elsewhere, in auto mode (a datacenter's
+                # nodes can share one gateway, so the same place again is usually no use).
+                if isinstance(e, Unreachable):
+                    mark_node(node, "bad", variant, dc, "never answered on SSH")
+                    record_failure(variant, dc, str(e))
+                same_place = isinstance(e, NodeFault)
+                others = (candidates(choice) if same_place
+                          else candidates(choice, strict=True) if choice in AUTO_CHOICES else [])
+                if retries >= C["rent_retries"] or not others:
+                    abandon_instance(iid)
+                    if same_place:
+                        record_failure(variant, dc, str(e))
+                        raise NoWorker(f"{variant} in {dc}: {e}. Node {(node or '?')[:8]} is skipped for {hrs} and "
+                                       f"that place is tagged 'failed' until {clears}; pick another GPU in the dropdown.")
+                    raise NoWorker(f"{variant} in {dc} was unreachable: {e}. It is tagged 'failed' until {clears}; "
+                                   f"pick another GPU in the dropdown"
+                                   + ("" if others else " (no other matching GPU is free right now)") + ".")
+                retries += 1
+                if same_place:
+                    alert("warn", "Broken CloudRift node: renting again",
+                          f"{variant} in {dc}: {e}. Terminated it; node {(node or '?')[:8]} is skipped for {hrs}.")
+                else:
+                    alert("warn", "GPU worker unreachable: trying another",
+                          f"{variant} in {dc}: {e}. Terminated it; that place is tagged 'failed' until {clears}.")
+                abandon_instance(iid)
+        st = snapshot()
+        fresh_setup = not st.get("setup_done")
+        if fresh_setup:
+            setup_worker(st, preload, extra_models)     # preloads download during the setup
+        check_cancel()
+        set_state(detail="Connecting")
+        TUNNEL.ensure(snapshot())
+        deadline = time.time() + 180
+        while True:
+            check_cancel()
+            poll_worker()
+            if RT.worker_err is None:
+                break
+            if time.time() > deadline:
+                raise RuntimeError(f"the worker's ComfyUI did not answer through the tunnel: {RT.worker_err}")
+            TUNNEL.ensure(snapshot())
+            sleep_or_cancel(3)
+        dev = ((RT.worker or {}).get("devices") or [{}])[0]
+        if RT.cancel.is_set():
+            raise Cancelled()
+        set_state(phase="on", detail="Ready", ready_at=time.time(), last_activity=time.time(), failure_at=None)
+        record_good_session(st_get("instance_type"), st_get("datacenter"))
+        alert("info", "GPU worker is on",
+              f"{dev.get('name', 'GPU')}, {dev.get('vram_total', 0) / 2**30:.0f} GiB, ready in "
+              f"{(time.time() - t0) / 60:.1f} min at {money(st_get('cost_per_hour_cents'))}/h"
+              + (" (resumed from its saved disk)." if st_get("boot_disk") else "."))
+        if not fresh_setup and (preload or extra_models):      # resumed worker: fetch them now
+            items = list(extra_models)
+            for n in preload:
+                try:
+                    items += template_models(n)
+                except Exception as e:
+                    log(f"preload {n}: {e}")
+            items, _ = validate_models(items)
+            if items:
+                new_download_job(items, "preload")
+    except Cancelled:
+        log("start cancelled")
+        if st_get("instance_id") and st_get("phase") != "stopping":
+            stop_worker("cancelled while starting")
+    except Exception as e:
+        log("provision failed:\n" + traceback.format_exc())
+        if RT.cancel.is_set():
+            return
+        if st_get("instance_id"):
+            set_state(phase="error", detail=str(e), failure_at=time.time())
+            alert("error", "GPU worker setup failed",
+                  f"{e}. The rented worker is still billing; it will be terminated in "
+                  f"{C['failure_grace']:g} min unless you click ON again to retry the setup.")
+        else:
+            clear_instance(phase="off", detail=str(e))
+            alert("error", "Could not start the GPU worker", str(e))
+
+
+def abandon_instance(iid):
+    """Terminates a worker that never became usable and forgets it, staying in 'starting'."""
+    TUNNEL.stop(snapshot())
+    try:
+        terminate_api(iid)
+    except ApiError as e:
+        alert("error", "Could not terminate the unreachable worker",
+              f"{e}. The orphan check retries; check the CloudRift console for {iid}.")
+    with _state_lock:
+        for k in INSTANCE_KEYS:
+            if k not in ("last_activity", "hold_until"):
+                STATE.pop(k, None)
+        _write_state()
+
+
+ACCOUNT_KEY_NAME = "comfy-on-tap-controller"
+
+
+def worker_ssh_keys():
+    """The rental's ssh_key, sent the way the CloudRift console sends it: saved account keys by id. That is
+    the controller's own key (registered on the account as comfy-on-tap-controller) plus the account keys named
+    in WORKER_SSH_KEYS ('*' = all), so you can also log in to the worker from your own machines."""
+    pub = SSH_KEY.with_name(SSH_KEY.name + ".pub").read_text().strip()
+    try:
+        keys = api("/ssh-keys/list", {}).get("keys") or []
+        mine = next((k for k in keys if (k.get("public_key") or "").split()[:2] == pub.split()[:2]), None)
+        if not mine:
+            mine = (api("/ssh-keys/add", {"name": ACCOUNT_KEY_NAME, "public_key": pub}) or {}).get("public_key")
+            log(f"registered the controller's SSH key on the CloudRift account as {ACCOUNT_KEY_NAME}")
+            if not (mine or {}).get("id"):
+                keys = api("/ssh-keys/list", {}).get("keys") or []
+                mine = next(k for k in keys if (k.get("public_key") or "").split()[:2] == pub.split()[:2])
+        want = C["worker_ssh_keys"]
+        extra = [k for k in keys if k.get("id") and k["id"] != mine["id"] and k.get("public_key")
+                 and ("*" in want or k.get("name") in want)]
+        # Also appended over SSH after login (a no-op when cloud-init already installed them).
+        RT.extra_keys = [" ".join(k["public_key"].split()[:2]) for k in extra]
+        log("worker SSH keys: " + ", ".join([mine.get("name") or ACCOUNT_KEY_NAME] + [k.get("name") or "?" for k in extra]))
+        return {"ById": [mine["id"]] + [k["id"] for k in extra]}
+    except (ApiError, KeyError, StopIteration, TypeError) as e:
+        log(f"account SSH keys unavailable ({e}); sending the controller's public key")
+        RT.extra_keys = []
+        return {"PublicKeys": [pub]}
+
+
+def add_extra_keys(st):
+    keys = getattr(RT, "extra_keys", None) or []
+    if not keys:
+        return
+    body = "".join(k + "\n" for k in keys)
+    try:
+        ssh_run(st, "umask 077; mkdir -p ~/.ssh; touch ~/.ssh/authorized_keys; "
+                    "while read -r k; do grep -qxF \"$k\" ~/.ssh/authorized_keys || echo \"$k\" >> ~/.ssh/authorized_keys; done",
+                input_data=body)
+        log(f"added {len(keys)} account SSH key(s) to the worker (WORKER_SSH_KEYS) for debugging logins")
+    except Exception as e:
+        log(f"could not add the account SSH keys: {e}")
+
+
+def want_public_ip(variant, dc):
+    """PUBLIC_IP=1 always, auto where the datacenter offers public IPs, 0 never. Some machines need one:
+    without it the rental's address was the host's own, whose SSH refused every key. (Some datacenters ignore
+    the flag and forward a port on a shared gateway instead; that works too.)"""
+    if C["public_ip"] in ("1", "true", "yes"):
+        return True
+    if C["public_ip"] == "auto":
+        return bool(((variant.get("ip_availability_per_dc") or {}).get(dc) or {}).get("public_ips"))
+    return False
+
+
+def rented(iid, o, pending, disk_id=None):
+    """Remembers the new worker."""
+    try:
+        KNOWN_HOSTS.unlink()
+    except OSError:
+        pass
+    cost = float(o["cost_per_hour_cents"] or 0)
+    set_state(instance_id=iid, instance_type=o["name"], cost_per_hour_cents=cost, rented_at=time.time(),
+              datacenter=o["datacenter"], setup_done=False, gpu_brand=o["brand"], recipe=o["recipe"],
+              local_port=TUNNEL_PORT, last_activity=time.time(), host=None, ssh_port=None, user=None,
+              node_id=None, pending_at_start=pending, boot_disk=disk_id)
+    alert("info", "Resumed a GPU worker from its saved disk" if disk_id else "Rented a GPU worker",
+          f"{o['brand']} {o['vram_gib']} GB, {o['name']} in {o['datacenter']} at {money(cost)}/h (instance {iid[:8]}).")
+
+
+def rent_saved(disk_id):
+    """Rents the machine that has the saved disk, and boots from it. Raises NoWorker if that is not possible now."""
+    set_state(detail="Looking for the saved disk")
+    fresh = "Pick a GPU in the dropdown for a normal start."
+    d = next((d for d in saved_disks(all_offers()) if d["disk_id"] == disk_id), None)
+    if not d:
+        raise NoWorker(f"the saved disk is gone: CloudRift erases it when its machine needs the space. {fresh}")
+    if not d["free"]:
+        raise NoWorker(f"the saved disk is still there, but no {d['name']} machine is free now. Try again later. {fresh}")
+    ssh_keys = worker_ssh_keys()
+    refresh_balance()
+    eff, cost = effective_balance(), float(d["cost_per_hour_cents"] or 0)
+    if eff is not None and eff < floor_cents() + C["start_min_minutes"] / 60 * cost:
+        raise NoWorker(f"balance {money(eff)} too low for {d['name']}")
+    check_cancel()
+    set_state(detail=f"Resuming {d['brand']} {d['name']} ({money(cost)}/h)")
+    log(f"resuming {d['name']} on node {d['node_id'][:8]} from saved disk {disk_id} at {money(cost)}/h")
+    try:
+        r = api("/instances/rent", {
+            "selector": {"ByNodeId": {"node_id": d["node_id"], "instance_type": d["name"]}},
+            "boot_volume_id": disk_id,          # keeps the disk's own system, so no image
+            "config": {"VirtualMachine": {"cloudinit_url": resolve_image(d["recipe"])[1], "ssh_key": ssh_keys}},
+            "with_public_ip": want_public_ip(d["_variant"], d["datacenter"]),
+            "name": WORKER_NAME,
+            "tags": [TAG],
+        })
+    except ApiError as e:
+        log(f"resume failed: {e}")
+        raise NoWorker(f"CloudRift could not start the machine with the saved disk; somebody else may be using it. {fresh}")
+    iid = (r.get("instance_ids") or [None])[0]
+    if not iid:
+        raise NoWorker(f"resuming returned no instance id: {r}")
+    rented(iid, d, RT.pending, disk_id)
+
+
+def rent_new(choice="auto", strict=False):
+    if choice.startswith("disk:"):
+        return rent_saved(choice[5:])
+    set_state(detail="Finding a free GPU" if choice in AUTO_CHOICES else f"Renting {choice.split('|')[0]}")
+    cands = candidates(choice, strict=strict)
+    if not cands:
+        if choice not in AUTO_CHOICES:
+            raise NoWorker(f"{choice.replace('|', ' in ')} is not free right now; pick another GPU in the dropdown")
+        what = "GPU" if choice == "cheapest" else C["gpu_match"]
+        raise NoWorker(f"no free {what} under {money(C['max_price'])}/h"
+                       + (" that has not failed" if strict else "")
+                       + "; pick another GPU in the dropdown or try again later")
+    ssh_keys = worker_ssh_keys()
+    refresh_balance()
+    last_err = None
+    for o in cands:
+        check_cancel()
+        v, dcs = o["_variant"], [o["datacenter"]]
+        cost = float(v.get("cost_per_hour") or 0)
+        eff = effective_balance()
+        if eff is not None and eff < floor_cents() + C["start_min_minutes"] / 60 * cost:
+            last_err = f"balance {money(eff)} too low for {v['name']}"
+            continue
+        image, cloudinit = resolve_image(o["recipe"])
+        # Nodes where a worker came up before are asked for by id first; then any free node of the type.
+        selectors = [(f"node {n[:8]}", {"ByNodeId": {"node_id": n, "instance_type": v["name"]}})
+                     for n in preferred_nodes(v["name"], o["datacenter"])]
+        selectors.append(("any node", {"ByInstanceTypeAndLocation": {"instance_type": v["name"], "datacenters": dcs}}))
+        for label, selector in selectors:
+            data = {
+                "selector": selector,
+                "config": {"VirtualMachine": {"image_url": image, "cloudinit_url": cloudinit,
+                                              "ssh_key": ssh_keys}},
+                "with_public_ip": want_public_ip(v, o["datacenter"]),
+                "recipe": o["recipe"],              # the console sends the recipe name too
+                "name": WORKER_NAME,
+                "tags": [TAG],
+            }
+            set_state(detail=f"Renting {o['brand']} {v['name']} ({money(cost)}/h)")
+            log(f"renting {v['name']} ({label}) in {dcs} at {money(cost)}/h, image '{o['recipe']}'")
+            try:
+                r = api("/instances/rent", data)
+            except ApiError as e:
+                last_err = str(e)
+                log(f"rent {v['name']} ({label}) failed: {e}")
+                continue
+            iid = (r.get("instance_ids") or [None])[0]
+            if not iid:
+                last_err = f"rent returned no instance id: {r}"
+                continue
+            rented(iid, o, RT.pending)
+            return
+    raise NoWorker(f"could not rent a worker: {last_err}")
+
+
+def wait_vm():
+    iid = st_get("instance_id")
+    deadline = time.time() + 25 * 60
+    while True:
+        check_cancel()
+        try:
+            inst = get_instance(iid)
+        except ApiError as e:
+            log(f"instance check failed: {e}")
+            sleep_or_cancel(10)
+            continue
+        RT.inst, RT.inst_at = inst, time.time()
+        RT.inst_due = RT.inst_at + 30
+        status = inst.get("status") if inst else "missing"
+        if status in ("Failed", "Inactive", "Deactivating", "missing"):
+            raise RuntimeError(f"the instance is {status}: {json.dumps((inst or {}).get('failure'))[:300]}")
+        node = inst.get("node_id")
+        if node and node != st_get("node_id"):
+            set_state(node_id=node)
+            bad = None if st_get("boot_disk") else node_bad_mark(node)       # a saved disk is on this node only
+            if bad:
+                raise NodeFault(f"it landed on node {node[:8]}, which {bad.get('reason') or 'failed'} recently")
+        host, port, user, ready = ssh_endpoint(inst)
+        if status == "Active" and host and ready:
+            set_state(host=host, ssh_port=port, user=user)
+            log(f"VM ready: {user}@{host} port {port}")
+            return
+        set_state(detail=f"Waiting for the VM ({status}{', booting' if status == 'Active' else ''})")
+        if time.time() > deadline:
+            raise RuntimeError("the VM did not become ready in 25 minutes")
+        sleep_or_cancel(10)
+
+
+def wait_ssh():
+    # Normally SSH answers within about 2 minutes of the VM being ready, but a VM can also never answer, so give
+    # up after SSH_TIMEOUT_MINUTES. Probing with plain `ssh` every few seconds can trip a router's SSH burst
+    # block, which looks exactly like an unreachable VM. Probe with one SYN every 30 s; connect once it answers.
+    set_state(detail="Waiting for SSH")
+    deadline = time.time() + C["ssh_timeout"] * 60
+    probes = denied = 0
+    first_denied = None
+    sshd_up = False
+    while True:
+        check_cancel()
+        st = snapshot()
+        probes += 1
+        # While sshd is known to answer (it just refused the key), log in directly instead of probing first:
+        # a probe plus a login every 30 s is enough to trip a router's burst block. Otherwise probe with one SYN, since a login to a silent port retransmits its SYN.
+        if sshd_up or port_open(st["host"], st["ssh_port"]):
+            set_state(detail="SSH port open; logging in")
+            if ensure_master(st, wait=True):
+                log(f"SSH is up (after {probes} attempt(s))")
+                return
+            last = (DATA / "logs" / "ssh-master.log").read_text(errors="replace")[-2000:].rsplit("\n--- ", 1)[-1]
+            sshd_up = "Permission denied" in last
+            if sshd_up:
+                denied += 1
+                first_denied = first_denied or time.time()
+                set_state(detail=f"SSH answered but refused the key ({denied}x); cloud-init may still be adding it")
+                # Cloud-init has the keys in place well within a minute of boot.
+                if time.time() - first_denied >= 4 * 60:
+                    raise KeyRefused(f"the VM's SSH refused the controller's key for 4 min ({denied} logins)")
+        if time.time() > deadline:
+            raise Unreachable(f"SSH did not answer in {C['ssh_timeout']:g} min ({probes} probes)")
+        sleep_or_cancel(60 if denied else 30)
+
+
+def stop_worker(reason, by="user"):
+    """Asks CloudRift to terminate the worker. The guard confirms it and retries if needed."""
+    RT.cancel.set()
+    p = RT.proc
+    if p is not None and p.poll() is None:
+        p.terminate()
+    st = snapshot()
+    iid = st.get("instance_id")
+    if iid:
+        wipe_secrets(st)
+    TUNNEL.stop(st)
+    if not iid:
+        if st["phase"] != "off":
+            clear_instance(phase="off", detail="")
+        return True, "No worker to terminate."
+    set_state(phase="stopping", detail=f"Terminating: {reason}", stop_reason=reason,
+              terminate_requested_at=time.time())
+    log(f"terminating {iid}: {reason} ({by})")
+    try:
+        terminate_api(iid)
+    except ApiError as e:
+        alert("error", "Terminate request failed; retrying", f"{e}. CloudRift may still be billing {iid[:8]}.")
+        return False, f"Terminate failed ({e}); the guard keeps retrying."
+    RT.inst_due = 0         # confirm on the next guard tick
+    return True, "Terminating the worker."
+
+
+def finish_stop(inst):
+    st = snapshot()
+    hrs = (time.time() - (st.get("rented_at") or time.time())) / 3600
+    cost = hrs * float(st.get("cost_per_hour_cents") or 0)
+    secs = ((inst or {}).get("usage_info") or {}).get("usage", {}).get("secs")
+    if secs:
+        hrs, cost = secs / 3600, secs / 3600 * float(st.get("cost_per_hour_cents") or 0)
+    reason = st.get("stop_reason") or "stopped"
+    if reason == "setup failed":
+        drop_disk(st.get("boot_disk"))
+    clear_instance(phase="off", detail=f"Off ({reason})", last_session={
+        "instance_id": st.get("instance_id"), "type": st.get("instance_type"), "hours": round(hrs, 3),
+        "cost_cents": round(cost, 1), "reason": reason, "ended": time.time()})
+    TUNNEL.stop()
+    RT.worker = RT.queue_info = None
+    RT.inst = None
+    RT.warned.discard("idle")
+    RT.warned.discard("cap")
+    alert("info" if reason in ("turned off", "idle") else "warn", "GPU worker terminated",
+          f"Reason: {reason}. Session {hrs * 60:.0f} min, about {money(cost)}. Billing stopped.")
+    RT.holds = {k: v for k, v in RT.holds.items() if k != st.get("instance_id")}      # released with the instance
+    RT.balance_due = 0      # fresh balance soon
+    RT.offers_at = 0        # and a fresh GPU list, with the disk this worker leaves behind
+
+
+# ============================================================================= guard
+def guard_loop():
+    while True:
+        try:
+            guard_tick()
+        except Exception:
+            log("guard error:\n" + traceback.format_exc())
+        time.sleep(5)
+
+
+def guard_tick():
+    now = time.time()
+    if api_key_present() and now >= RT.balance_due:
+        refresh_balance()
+    st = snapshot()
+    phase, iid = st["phase"], st.get("instance_id")
+    provisioning = RT.provision_thread is not None and RT.provision_thread.is_alive()
+
+    # -- instance status (also confirms terminations)
+    if iid and now >= RT.inst_due and not (provisioning and not st.get("host")):
+        try:
+            inst = get_instance(iid)
+            RT.inst, RT.inst_at = inst, time.time()
+            RT.inst_due = RT.inst_at + (10 if st_get("phase") == "stopping" else 30)
+            status = inst.get("status") if inst else "missing"
+            if status in ("Inactive", "Failed", "missing"):
+                if phase == "stopping":
+                    finish_stop(inst)
+                elif not provisioning:
+                    set_state(stop_reason=f"CloudRift reports the instance {status}")
+                    finish_stop(inst)
+                return
+            drain = (inst or {}).get("node_drain_info")
+            if drain and "drain" not in RT.warned:
+                RT.warned.add("drain")
+                alert("warn", "CloudRift is draining the worker's host",
+                      f"{drain.get('reason', '')} (stop at {drain.get('scheduled_stop_at')}). Save your work.")
+        except ApiError as e:
+            RT.inst_due = now + (5 if phase == "stopping" else 15)
+            log(f"instance check failed: {e}")
+
+    st = snapshot()
+    phase, iid = st["phase"], st.get("instance_id")
+
+    # -- retry a termination that has not gone through
+    if phase == "stopping" and iid and now - (st.get("terminate_requested_at") or 0) > 90:
+        set_state(terminate_requested_at=now)
+        log(f"instance {iid} still not terminated; asking again")
+        try:
+            terminate_api(iid)
+        except ApiError as e:
+            alert("error", "Terminate still failing", f"{e}. Check the CloudRift console: instance {iid}.")
+
+    # -- balance guard
+    eff = effective_balance(st)
+    rate = float(st.get("cost_per_hour_cents") or 0)
+    floor, warn = floor_cents(), warn_cents()
+    if eff is not None:
+        if iid and phase in ("starting", "on", "error"):
+            if eff - guard_margin(rate) < floor:
+                alert("error", f"CloudRift balance below {money(floor)}: terminating the GPU worker",
+                      f"Balance is about {money(eff)}. Top up or lower the cutoff to use the GPU again.")
+                stop_worker(f"balance below {money(floor)}", by="guard")
+                if C["terminate_all_low"]:
+                    terminate_others("low balance")
+                return
+            if eff < warn and "balance" not in RT.warned:
+                RT.warned.add("balance")
+                mins = (eff - floor) / rate * 60 if rate else 0
+                alert("warn", f"CloudRift balance low: {money(eff)}",
+                      f"The worker will be terminated automatically in about {mins:.0f} min, "
+                      f"before the balance reaches {money(floor)}.")
+        if eff >= warn + 50:
+            RT.warned.discard("balance")
+        if eff < floor and "floor" not in RT.warned:
+            RT.warned.add("floor")
+            alert("warn", f"CloudRift balance is {money(eff)}, below {money(floor)}",
+                  "The GPU worker cannot be turned on until you top up or lower the cutoff.")
+        elif eff >= floor + 50:
+            RT.warned.discard("floor")
+    elif iid and RT.balance_err_since and now - RT.balance_err_since > 600 and "balance_err" not in RT.warned:
+        RT.warned.add("balance_err")
+        alert("error", "Cannot read the CloudRift balance",
+              f"{RT.balance_err}. The balance guard is blind while the worker runs; turn it off if unsure.")
+    if RT.balance_err is None:
+        RT.warned.discard("balance_err")
+
+    # -- tunnel and worker health
+    if iid and st.get("host") and (phase == "on" or (phase == "error" and st.get("setup_done"))):
+        TUNNEL.ensure(st)
+        if now - RT.worker_at >= 15:
+            poll_worker()
+            if phase == "on" and RT.worker_err and now - RT.worker_ok_at > 180 and "unreachable" not in RT.warned:
+                RT.warned.add("unreachable")
+                alert("warn", "GPU worker not reachable", f"{RT.worker_err}. The tunnel keeps retrying.")
+            if RT.worker_err is None:
+                RT.warned.discard("unreachable")
+
+    # -- idle guard
+    if phase == "on":
+        idle_min = float(st.get("idle_minutes") or 0)
+        if worker_busy() or RT.busy_tasks or (st.get("hold_until") or 0) > now:
+            if now - (st.get("last_activity") or 0) > 20:
+                set_state(last_activity=now)
+            RT.warned.discard("idle")
+        elif idle_min > 0:
+            idle = now - (st.get("last_activity") or now)
+            warn_at = max(idle_min - 5, idle_min * 0.8) * 60
+            if idle > warn_at and "idle" not in RT.warned:
+                RT.warned.add("idle")
+                alert("warn", "GPU worker idle",
+                      f"Idle for {idle / 60:.0f} min; it will be terminated in about {max(1, idle_min - idle / 60):.0f} min. "
+                      f"Use Hold to keep it.")
+            if idle > idle_min * 60:
+                stop_worker("idle", by="guard")
+                return
+
+    # -- session cap
+    if iid and C["max_hours"] > 0 and phase in ("on", "error"):
+        up_h = (now - (st.get("rented_at") or now)) / 3600
+        if up_h > C["max_hours"] - 1 / 6 and "cap" not in RT.warned:
+            RT.warned.add("cap")
+            alert("warn", "Session limit soon", f"The worker will be terminated at {C['max_hours']:g} h (MAX_SESSION_HOURS).")
+        if up_h > C["max_hours"]:
+            stop_worker(f"session limit {C['max_hours']:g} h", by="guard")
+            return
+
+    # -- failed setup: terminate after a grace period
+    if phase == "error" and iid and not provisioning and now - (st.get("failure_at") or now) > C["failure_grace"] * 60:
+        stop_worker("setup failed", by="guard")
+        return
+
+    # -- a 'starting' state without a thread (controller restarted mid-setup): resume
+    if phase == "starting" and not provisioning:
+        log("found an interrupted start; resuming")
+        RT.cancel.clear()
+        RT.provision_thread = threading.Thread(target=provision, args=([], []), daemon=True)
+        RT.provision_thread.start()
+
+    # -- what turning on would rent (shown in the panel and the power button)
+    if phase == "off" and api_key_present() and now - RT.offers_at > 120:
+        offers(refresh=True)
+
+    # -- orphans and other instances
+    if api_key_present() and now - RT.orphans_at > 300:
+        RT.orphans_at = now
+        check_orphans(provisioning)
+
+
+def check_orphans(provisioning):
+    try:
+        active = list_active()
+    except ApiError as e:
+        log(f"instance list failed: {e}")
+        return
+    mine = st_get("instance_id")
+    others = []
+    for i in active:
+        if i.get("id") == mine:
+            continue
+        rate = (i.get("resource_info") or {}).get("cost_per_hour")
+        info = {"id": i.get("id"), "name": i.get("instance_name"), "status": i.get("status"),
+                "type": (i.get("resource_info") or {}).get("instance_type"), "cost_per_hour_cents": rate,
+                "tags": i.get("tags") or []}
+        if TAG in (i.get("tags") or []) and not provisioning:
+            if RT.orphan_seen.get(i["id"]):
+                alert("warn", "Terminating an orphaned comfy-on-tap worker",
+                      f"Instance {i['id'][:8]} ({info['type']}) carries the comfy-on-tap tag but is not the current worker.")
+                try:
+                    terminate_api(i["id"])
+                except ApiError as e:
+                    alert("error", "Could not terminate the orphan", f"{e}. Terminate {i['id']} in the console.")
+            else:
+                RT.orphan_seen[i["id"]] = time.time()
+        else:
+            others.append(info)
+    if others and {o["id"] for o in others} != {o["id"] for o in RT.others}:
+        alert("warn", f"{len(others)} other CloudRift instance(s) running",
+              "Not managed by comfy-on-tap (they also use the balance): " +
+              ", ".join(f"{o['name'] or o['id'][:8]} {money(o['cost_per_hour_cents'])}/h" for o in others))
+    RT.others = others
+
+
+def terminate_others(reason):
+    for o in RT.others:
+        try:
+            terminate_api(o["id"])
+            alert("warn", "Terminated another instance", f"{o['name'] or o['id'][:8]} ({reason}).")
+        except ApiError as e:
+            alert("error", "Could not terminate another instance", f"{o['id']}: {e}")
+
+
+# ============================================================================= status
+def status():
+    st = snapshot()
+    now = time.time()
+    rate = float(st.get("cost_per_hour_cents") or 0)
+    eff = effective_balance(st)
+    inst = None
+    if st.get("instance_id"):
+        up = now - (st.get("rented_at") or now)
+        inst = {"id": st["instance_id"], "type": st.get("instance_type"), "cost_per_hour_cents": rate,
+                "rented_at": st.get("rented_at"), "uptime_s": up, "cost_so_far_cents": up / 3600 * rate,
+                "datacenter": st.get("datacenter"), "status": (RT.inst or {}).get("status"),
+                "node_id": st.get("node_id"),
+                "ssh": f"ssh -p {st['ssh_port']} {st['user']}@{st['host']}" if st.get("host") else None}
+    w = None
+    if RT.worker:
+        dev = (RT.worker.get("devices") or [{}])[0]
+        q = RT.queue_info or {}
+        w = {"reachable": RT.worker_err is None, "gpu": dev.get("name"), "vram_total": dev.get("vram_total"),
+             "vram_free": dev.get("vram_free"), "comfyui_version": (RT.worker.get("system") or {}).get("comfyui_version"),
+             "queue_running": len(q.get("queue_running") or []), "queue_pending": len(q.get("queue_pending") or []),
+             "error": RT.worker_err}
+    idle_for = now - (st.get("last_activity") or now) if st["phase"] == "on" else 0
+    runway = (eff - floor_cents()) / rate * 60 if (eff is not None and rate and inst) else None
+    return {
+        "phase": st["phase"], "detail": st.get("detail", ""), "instance": inst, "worker": w,
+        "balance": {"cents": RT.balance, "effective_cents": eff, "pending_cents": RT.pending,
+                    "checked_at": RT.balance_at if RT.balance is not None else None, "error": RT.balance_err,
+                    "floor_cents": floor_cents(), "warn_cents": warn_cents(), "margin_cents": guard_margin(rate),
+                    "runway_minutes": runway},
+        "idle": {"minutes": st.get("idle_minutes"), "idle_for_s": idle_for, "hold_until": st.get("hold_until"),
+                 "busy": sorted(RT.busy_tasks) + (["queue"] if worker_busy() else [])},
+        "downloads": list(RT.downloads.values())[-10:],
+        "alerts": (st.get("alerts") or [])[-30:],
+        "others": RT.others,
+        "last_session": st.get("last_session"),
+        "offer": chosen_offer(),
+        "gpu_choice": st.get("gpu_choice") or "auto",
+        "offers": RT.offers or [],
+        "disks": RT.disks,
+        "api_key_present": api_key_present(),
+        "ssh_public_key": SSH_KEY.with_name(SSH_KEY.name + ".pub").read_text().strip() if SSH_KEY.exists() else None,
+        "config": {k: C[k] for k in ("gpu_match", "max_price", "idle_minutes", "failure_grace",
+                                     "max_hours", "comfy_ref", "default_preload", "comfy_public_url", "start_min_minutes")},
+        "now": now,
+    }
+
+
+# ============================================================================= login
+# Who may do what:
+#   * a person with the password (login cookie, or "Authorization: Bearer <password>" from scripts): everything
+#   * the ComfyUI container (BRIDGE_TOKEN): only what pressing Run needs, i.e. fetch models onto a worker that is
+#     already on. It cannot turn the GPU on, so a visitor to ComfyUI who has not logged in cannot either.
+#   * anybody else: the login page, /api/health, and a status with nothing but the worker's phase
+COOKIE = "comfy_on_tap"
+PASSWORD_FILE = SECRETS / "panel_password"
+SESSION_KEY_FILE = SECRETS / "session_key"
+BRIDGE_TOKEN_FILE = DATA / "state" / "bridge_token"    # this folder is mounted read-only in the ComfyUI container
+_login_lock = threading.Lock()
+
+
+def _secret_file(path, make):
+    """Reads a secret, creating it (mode 600) on first use."""
+    try:
+        v = path.read_text().strip()
+        if v:
+            return v
+    except FileNotFoundError:
+        pass
+    v = make()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(v + "\n")
+    os.chmod(path, 0o600)
+    return v
+
+
+def panel_password():
+    """Read on every use, so editing the file takes effect at once (and logs everybody out)."""
+    return _secret_file(PASSWORD_FILE, lambda: secrets.token_urlsafe(15))
+
+
+def bridge_token():
+    return _secret_file(BRIDGE_TOKEN_FILE, lambda: secrets.token_urlsafe(32))
+
+
+def _same(a, b):
+    return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())
+
+
+def _sign(expires):
+    key = f"{_secret_file(SESSION_KEY_FILE, lambda: secrets.token_urlsafe(32))}|{panel_password()}"
+    return hmac.new(key.encode(), f"login|{expires}".encode(), hashlib.sha256).hexdigest()
+
+
+def new_session():
+    expires = int(time.time() + C["login_days"] * 86400)
+    return f"{expires}.{_sign(expires)}"
+
+
+def session_ok(value):
+    expires, _, sig = (value or "").partition(".")
+    if not re.match(r"^[0-9]{1,12}$", expires) or int(expires) < time.time():
+        return False
+    return _same(sig, _sign(int(expires)))
+
+
+def check_password(given):
+    """One try at a time, and a wrong one costs a second, so guessing over the network is slow."""
+    with _login_lock:
+        if _same(str(given or ""), panel_password()):
+            return True
+        time.sleep(1)
+        return False
+
+
+# ============================================================================= HTTP
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "comfy-on-tap"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, body, ctype="application/json", headers=()):
+        data = body if isinstance(body, bytes) else json.dumps(body, default=str).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        for k, v in headers:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _host_ok(self):
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
+        return host in C["allowed_hosts"]
+
+    def _who(self):
+        """'user' (knows the password), 'bridge' (the ComfyUI container) or None."""
+        try:
+            cookie = http.cookies.SimpleCookie(self.headers.get("Cookie") or "").get(COOKIE)
+        except http.cookies.CookieError:
+            cookie = None
+        if cookie and session_ok(cookie.value):
+            return "user"
+        auth = self.headers.get("Authorization") or ""
+        if auth.startswith("Bearer ") and check_password(auth[7:]):
+            return "user"
+        return "bridge" if _same(self.headers.get("X-Bridge-Token"), bridge_token()) else None
+
+    def _denied(self):
+        return self._send(401, {"ok": False, "error": "login required", "login_required": True,
+                                "message": "Log in with the control panel password first."})
+
+    def do_GET(self):
+        if not self._host_ok():
+            return self._send(403, {"error": "host not allowed: add the name you typed to ALLOWED_HOSTS in config.env"})
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        try:
+            if u.path in ("/", "/index.html"):
+                return self._send(200, (APP / "panel.html").read_bytes(), "text/html; charset=utf-8")
+            if u.path == "/api/health":
+                return self._send(200, {"ok": True})
+            who = self._who()
+            if u.path == "/api/status" and who != "user":
+                return self._send(200, {"phase": st_get("phase"), "login_required": True})
+            if who is None or (who == "bridge" and not u.path.startswith("/api/models/jobs/")):
+                return self._denied()
+            if u.path == "/api/status":
+                return self._send(200, status())
+            if u.path == "/api/log":
+                n = min(3000, int((q.get("n") or ["300"])[0]))
+                return self._send(200, {"lines": list(LOG)[-n:]})
+            if u.path == "/api/offers":
+                return self._send(200, {"offers": offers(refresh="refresh" in q), "disks": RT.disks, "error": getattr(RT, "offers_err", None)})
+            if u.path == "/api/templates":
+                try:
+                    return self._send(200, {"templates": templates(refresh="refresh" in q)})
+                except Exception as e:
+                    return self._send(502, {"error": f"could not read templates from ComfyUI: {e}"})
+            if u.path.startswith("/api/models/jobs/"):
+                job = RT.downloads.get(u.path.rsplit("/", 1)[-1])
+                return self._send(200 if job else 404, job or {"error": "no such job"})
+            return self._send(404, {"error": "not found"})
+        except BrokenPipeError:
+            pass
+
+    def do_POST(self):
+        if not self._host_ok():
+            return self._send(403, {"error": "host not allowed"})
+        # A custom header forces a CORS preflight, so other web pages cannot trigger these.
+        if self.headers.get("X-Comfy-On-Tap") != "1":
+            return self._send(403, {"error": "missing X-Comfy-On-Tap header"})
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 2_000_000:
+            return self._send(413, {"error": "too large"})
+        try:
+            body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+        except ValueError:
+            return self._send(400, {"error": "bad json"})
+        path = urllib.parse.urlparse(self.path).path
+        body = body if isinstance(body, dict) else {}
+        try:
+            if path == "/api/login":
+                if not check_password(body.get("password")):
+                    log("login refused: wrong password")
+                    return self._send(403, {"ok": False, "message": "Wrong password."})
+                return self._send(200, {"ok": True, "message": "Logged in."}, headers=[(
+                    "Set-Cookie", f"{COOKIE}={new_session()}; Path=/; HttpOnly; SameSite=Strict; "
+                                  f"Max-Age={int(C['login_days'] * 86400)}")])
+            if path == "/api/logout":
+                return self._send(200, {"ok": True, "message": "Logged out."}, headers=[(
+                    "Set-Cookie", f"{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")])
+            who = self._who()
+            if who is None or (who == "bridge" and path != "/api/models/ensure"):
+                return self._denied()
+            return self._post(path, body)
+        except Exception as e:
+            log(f"POST {path} failed:\n{traceback.format_exc()}")
+            return self._send(500, {"ok": False, "message": str(e)})
+
+    def _post(self, path, body):
+        if path == "/api/gpu":
+            choice = str(body.get("choice") or "auto")
+            if not GPU_CHOICE.match(choice):
+                return self._send(400, {"ok": False, "message": "bad GPU choice"})
+            set_state(gpu_choice=choice)
+            o = chosen_offer()
+            now = f" (now {o['brand']} {o['vram_gib']} GB, {money(o['cost_per_hour_cents'])}/h)" if o else ""
+            return self._send(200, {"ok": True, "message": "GPU: " + (f"Auto: {C['gpu_match']}{now}" if choice == "auto"
+                                    else f"Auto: cheapest available{now}" if choice == "cheapest"
+                                    else ("saved disk, " if o and o.get("disk_id") else "")
+                                    + f"{o['brand']} {o['vram_gib']} GB, {money(o['cost_per_hour_cents'])}/h" if o
+                                    else "a saved disk that is not available now" if choice.startswith("disk:")
+                                    else choice.replace("|", " in "))})
+        if path == "/api/on":
+            if body.get("gpu"):
+                g = str(body["gpu"])
+                if not GPU_CHOICE.match(g):
+                    return self._send(400, {"ok": False, "message": "bad GPU choice"})
+                set_state(gpu_choice=g)
+            preload = [str(x) for x in (body.get("preload") or C["default_preload"])][:40]
+            ok, msg = start_worker(preload, body.get("models") or [])
+            return self._send(200 if ok else 409, {"ok": ok, "message": msg})
+        if path == "/api/off":
+            ok, msg = stop_worker("turned off")
+            return self._send(200, {"ok": ok, "message": msg})
+        if path == "/api/idle":
+            m = max(0.0, min(24 * 60.0, float(body.get("minutes", C["idle_minutes"]))))
+            set_state(idle_minutes=m, last_activity=time.time())
+            RT.warned.discard("idle")
+            return self._send(200, {"ok": True, "message": f"Idle guard: {m:g} min" if m else "Idle guard off"})
+        if path == "/api/floor":
+            ok, msg = set_floor(body.get("dollars"))
+            return self._send(200 if ok else 400, {"ok": ok, "message": msg})
+        if path == "/api/hold":
+            m = max(0.0, min(12 * 60.0, float(body.get("minutes", 60))))
+            set_state(hold_until=time.time() + m * 60 if m else 0, last_activity=time.time())
+            RT.warned.discard("idle")
+            return self._send(200, {"ok": True, "message": f"Idle guard paused for {m:g} min" if m else "Hold cleared"})
+        if path == "/api/models/ensure":
+            items = list(body.get("items") or [])
+            for name in body.get("templates") or []:
+                items += template_models(str(name))
+            if body.get("workflow"):
+                items += extract_models(body["workflow"])
+            ok, bad = validate_models(items)
+            if not ok:
+                return self._send(400, {"ok": False, "message": "no downloadable models found", "rejected": bad})
+            if st_get("phase") != "on":
+                return self._send(409, {"ok": False, "message": "The GPU worker is not on."})
+            job = new_download_job(ok, str(body.get("source") or "api"), bad)
+            return self._send(200, {"ok": True, "job": job})
+        if path == "/api/nodes/sync":
+            if st_get("phase") != "on":
+                return self._send(409, {"ok": False, "message": "The GPU worker is not on."})
+            threading.Thread(target=sync_nodes_job, daemon=True).start()
+            return self._send(200, {"ok": True, "message": "Syncing custom nodes to the worker."})
+        if path == "/api/alerts/clear":
+            set_state(alerts=[])
+            return self._send(200, {"ok": True})
+        return self._send(404, {"error": "not found"})
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main():
+    for d in (DATA / "state", DATA / "logs", SECRETS):
+        d.mkdir(parents=True, exist_ok=True)
+    os.chmod(SECRETS, 0o700)
+    load_log_history()
+    init_state()
+    ensure_ssh_key()
+    panel_password()
+    bridge_token()
+    log(f"controller starting; phase {STATE['phase']}, instance {STATE.get('instance_id') or '-'}; "
+        f"cutoff {money(floor_cents())}, warn {money(warn_cents())}, idle {C['idle_minutes']:g} min")
+    if not api_key_present():
+        log(f"no API key yet: put it in {SECRETS / 'cloudrift_api_key'}")
+    log("the control panel password is in the data folder: controller/secrets/panel_password")
+    threading.Thread(target=guard_loop, daemon=True, name="guard").start()
+    threading.Thread(target=download_loop, daemon=True, name="downloads").start()
+    srv = Server(("0.0.0.0", int(_env("PORT", "8190"))), Handler)
+    log("panel on :8190")
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,6 @@
+# Custom nodes installed ONLY on the GPU worker (git URL, optional tag/branch/commit).
+# Normally you do not need this file: every custom node in the server's ComfyUI (installed with the
+# Manager or listed in ../comfy/custom-nodes.txt) is copied to the worker automatically.
+# Use it for nodes that cannot be installed on the server (for example ones that need CUDA to import).
+#
+# https://github.com/example/ComfyUI-SomeCudaNode.git   v1.2.0

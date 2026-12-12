@@ -1,0 +1,65 @@
+# comfy-on-tap: an always-on ComfyUI (no GPU needed) + the controller that rents CloudRift GPU workers.
+# Settings: config.env (setup.sh links it to .env so compose can use it too).
+name: comfy-on-tap
+
+services:
+  controller:
+    build:
+      context: ./controller
+      args: {UID: "${PUID:-1000}", GID: "${PGID:-1000}"}
+    image: comfy-on-tap-controller
+    container_name: comfy-on-tap-controller
+    init: true                          # so `docker compose stop` and updates stop it at once
+    restart: unless-stopped
+    env_file: config.env
+    environment:
+      DATA_DIR: /data
+      WORKER_FILES: /worker
+      SERVER_CUSTOM_NODES: /comfy/custom_nodes
+      COMFY_URL: http://comfy:8188
+    volumes:
+      - ${DATA_ROOT}/controller:/data
+      - ./controller:/app:ro
+      - ./worker:/worker:ro
+      - ${DATA_ROOT}/comfy/custom_nodes:/comfy/custom_nodes:ro
+      - /etc/localtime:/etc/localtime:ro
+    ports:
+      - "${BIND_IP}:8190:8190"        # control panel; the worker tunnel (8189) stays on the docker network
+    networks: [comfy]
+    stop_grace_period: 15s
+    logging: {driver: json-file, options: {max-size: "20m", max-file: "3"}}
+
+  comfy:
+    build:
+      context: ./comfy
+      args: {COMFY_REF: "${COMFY_REF}", UID: "${PUID:-1000}", GID: "${PGID:-1000}"}
+    image: comfy-on-tap-comfyui:${COMFY_REF}
+    container_name: comfy-on-tap-comfyui
+    init: true                          # so `docker compose stop` and updates stop it at once
+    restart: unless-stopped
+    environment:
+      COMFY_ON_TAP_STATE: /state               # the bridge reads the controller's state.json and its token here
+      CLOUDRIFT_WORKER_HOST: controller        # ... and reaches the worker through the controller's tunnel
+      CONTROLLER_URL: http://controller:8190
+      CONTROLLER_PUBLIC_URL: ${CONTROLLER_PUBLIC_URL}
+      COMFY_EXTRA_ARGS: ${COMFY_EXTRA_ARGS}
+      TZ: ${TZ}
+    volumes:
+      - ${DATA_ROOT}/comfy/custom_nodes:/opt/ComfyUI/custom_nodes
+      - ./custom_nodes/comfy-on-tap-bridge:/opt/ComfyUI/custom_nodes/comfy-on-tap-bridge:ro
+      - ./custom_nodes/comfy-on-tap:/opt/ComfyUI/custom_nodes/comfy-on-tap:ro
+      - ./comfy/custom-nodes.txt:/config/custom-nodes.txt:ro
+      - ${DATA_ROOT}/comfy/user:/opt/ComfyUI/user          # saved workflows, settings
+      - ${DATA_ROOT}/comfy/input:/opt/ComfyUI/input
+      - ${DATA_ROOT}/comfy/models:/opt/ComfyUI/models      # models on the server (usually empty; they live on the worker)
+      - ${DATA_ROOT}/output:/opt/ComfyUI/output            # results from the worker land here
+      - ${DATA_ROOT}/controller/state:/state:ro
+      - /etc/localtime:/etc/localtime:ro
+    ports:
+      - "${BIND_IP}:8188:8188"
+    networks: [comfy]
+    depends_on: [controller]
+    logging: {driver: json-file, options: {max-size: "20m", max-file: "3"}}
+
+networks:
+  comfy: {}

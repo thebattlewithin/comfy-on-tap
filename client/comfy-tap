@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""comfy-tap: control the GPU worker from a terminal (macOS or Linux).
+
+  comfy-tap login URL     save the control panel address and password, e.g. http://my-server:8190
+
+  comfy-tap status        state, worker, balance, idle guard
+  comfy-tap gpus          the GPUs free right now, fresh from CloudRift (* = the current choice)
+  comfy-tap gpu CHOICE    pick one: a NAME|DATACENTER from `gpus`, auto (GPU_MATCH), or cheapest
+  comfy-tap on [TEMPLATE ...]   rent and set up the worker (optionally preload template models)
+  comfy-tap off           terminate the worker
+  comfy-tap hold [MIN]    pause the idle guard (default 60 min)
+  comfy-tap idle MIN      set the idle guard (0 = off)
+  comfy-tap floor DOLLARS set the low-balance cutoff (at least 0.01)
+  comfy-tap open          open ComfyUI and the control panel in the browser
+  comfy-tap log [N]       last N controller log lines
+  comfy-tap pull          copy new outputs to this computer now (see install-mac.sh)
+
+Settings are in ~/.config/comfy-on-tap: client.conf (CONTROLLER=...) and password (mode 600).
+"""
+import getpass
+import json
+import os
+import pathlib
+import sys
+import urllib.error
+import urllib.request
+import webbrowser
+
+CONF_DIR = pathlib.Path("~/.config/comfy-on-tap").expanduser()
+
+
+def conf(key, default=""):
+    try:
+        for line in (CONF_DIR / "client.conf").read_text().splitlines():
+            k, _, v = line.partition("=")
+            if k.strip() == key:
+                return v.strip().strip('"')
+    except OSError:
+        pass
+    return default
+
+
+def password():
+    try:
+        return (CONF_DIR / "password").read_text().strip()
+    except OSError:
+        return ""
+
+
+CTL = (os.environ.get("COMFY_ON_TAP_CONTROLLER") or conf("CONTROLLER")).rstrip("/")
+HEADERS = {"Content-Type": "application/json", "X-Comfy-On-Tap": "1", "Authorization": "Bearer " + password()}
+
+
+def login(url):
+    url = url.rstrip("/")
+    pw = getpass.getpass("Control panel password: ")
+    req = urllib.request.Request(url + "/api/login", data=json.dumps({"password": pw}).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "X-Comfy-On-Tap": "1"})
+    try:
+        urllib.request.urlopen(req, timeout=15).read()
+    except urllib.error.HTTPError as e:
+        sys.exit(json.loads(e.read() or b"{}").get("message") or "login failed (HTTP %d)" % e.code)
+    CONF_DIR.mkdir(parents=True, exist_ok=True)
+    f = CONF_DIR / "client.conf"
+    old = [ln for ln in (f.read_text().splitlines() if f.exists() else []) if not ln.startswith("CONTROLLER=")]
+    f.write_text("\n".join(old + ["CONTROLLER=" + url]) + "\n")
+    fd = os.open(CONF_DIR / "password", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as out:
+        out.write(pw + "\n")
+    os.chmod(CONF_DIR / "password", 0o600)
+    print("saved in %s" % CONF_DIR)
+
+
+def get(path):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(CTL + path, headers=HEADERS), timeout=15) as r:
+            j = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        j = json.loads(e.read() or b"{}")
+        if e.code != 401:
+            sys.exit(j.get("error") or "HTTP %d" % e.code)
+    if j.get("login_required"):
+        sys.exit("Not logged in, or the password changed. Run: comfy-tap login %s" % CTL)
+    return j
+
+
+def post(path, body=None):
+    req = urllib.request.Request(CTL + path, data=json.dumps(body or {}).encode(), method="POST",
+                                 headers=HEADERS)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            j = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        j = json.loads(e.read() or b"{}")
+    print(j.get("message") or j)
+
+
+def money(c):
+    return "?" if c is None else "$%.2f" % (c / 100)
+
+
+def status():
+    s = get("/api/status")
+    b, i, w = s["balance"], s.get("instance"), s.get("worker")
+    print("state      %s  %s" % (s["phase"], s.get("detail") or ""))
+    if i:
+        print("worker     %s  %s/h  up %.0f min  ~%s so far" % (i["type"], money(i["cost_per_hour_cents"]),
+                                                              i["uptime_s"] / 60, money(i["cost_so_far_cents"])))
+    if w:
+        print("gpu        %s  ComfyUI %s  queue %d+%d" % (w.get("gpu"), w.get("comfyui_version"),
+                                                         w["queue_running"], w["queue_pending"]))
+    run = " (about %.0f min to auto-off)" % b["runway_minutes"] if b.get("runway_minutes") is not None else ""
+    print("balance    %s%s; warn %s, auto-off %s" % (money(b.get("effective_cents")), run, money(b["warn_cents"]),
+                                                    money(b["floor_cents"])))
+    if s["phase"] == "on":
+        print("idle       %.0f of %s min" % (s["idle"]["idle_for_s"] / 60, s["idle"]["minutes"]))
+    if not s["api_key_present"]:
+        print("NOTE       no CloudRift API key on the server yet (see README)")
+    for a in (s.get("alerts") or [])[-3:]:
+        print("alert      [%s] %s: %s" % (a["level"], a["title"], a["text"]))
+
+
+def main():
+    a = sys.argv[1:]
+    cmd = a[0] if a else "status"
+    if cmd == "login" and len(a) > 1:
+        login(a[1])
+    elif cmd in ("login", "help", "-h", "--help"):
+        print(__doc__)
+    elif not CTL:
+        sys.exit("Run this first: comfy-tap login http://YOUR-SERVER:8190")
+    elif cmd == "status":
+        status()
+    elif cmd == "gpus":
+        get("/api/offers?refresh=1")
+        s = get("/api/status")
+        mark = lambda k: "*" if s["gpu_choice"] == k else " "
+        print("%s cheapest   Auto: cheapest available" % mark("cheapest"))
+        print("%s auto       Auto: %s" % (mark("auto"), s["config"]["gpu_match"]))
+        if s.get("offer") and s["gpu_choice"] in ("auto", "cheapest"):
+            print("             (now: %s %s in %s, %s/h)" % (s["offer"]["brand"], s["offer"]["name"], s["offer"]["datacenter"],
+                                                       money(s["offer"]["cost_per_hour_cents"])))
+        for d in s.get("disks") or []:
+            key = "disk:" + d["disk_id"]
+            print("%s %-44s %-14s %s/h  %s" % (mark(key), key, d["brand"], money(d.get("cost_per_hour_cents")),
+                                             "resume from saved disk" if d["free"] else "saved disk, machine busy now"))
+        for o in s.get("offers") or []:
+            key = "%s|%s" % (o["name"], o["datacenter"])
+            f = o.get("failed")
+            note = "  FAILED (clears after %d more good session(s))" % f.get("good_needed", 0) if f else ""
+            print("%s %-44s %-14s %3d GB  %s/h  %s%s" % (mark(key), key, o["brand"], o["vram_gib"],
+                                                       money(o["cost_per_hour_cents"]), o["free_nodes"], note))
+    elif cmd == "gpu":
+        post("/api/gpu", {"choice": a[1] if len(a) > 1 else "auto"})
+    elif cmd == "on":
+        post("/api/on", {"preload": a[1:]})
+    elif cmd == "off":
+        post("/api/off")
+    elif cmd == "hold":
+        post("/api/hold", {"minutes": float(a[1]) if len(a) > 1 else 60})
+    elif cmd == "idle":
+        post("/api/idle", {"minutes": float(a[1])})
+    elif cmd == "floor":
+        post("/api/floor", {"dollars": a[1].lstrip("$") if len(a) > 1 else None})
+    elif cmd == "open":
+        s = get("/api/status")
+        webbrowser.open(s["config"]["comfy_public_url"])
+        webbrowser.open(CTL)
+    elif cmd == "log":
+        print("\n".join(get("/api/log?n=%d" % (int(a[1]) if len(a) > 1 else 60))["lines"]))
+    elif cmd == "pull":
+        here = os.path.dirname(os.path.realpath(__file__))
+        os.execv(sys.executable, [sys.executable, "-I", os.path.join(here, "comfy-pull.py")])
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,201 @@
+# comfy-on-tap
+
+**ComfyUI that is always on, with a GPU you rent only while you use it.**
+
+ComfyUI runs all the time on a small home server without a GPU. You build and save workflows there whenever you like. When you
+want to generate, you press a power button in ComfyUI. comfy-on-tap rents a GPU on [CloudRift](https://www.cloudrift.ai), sets it
+up and connects it, and **Run** then works on that GPU. Results are saved on your server. When you stop working, the GPU is
+terminated, so you stop paying.
+
+```
+ your computer (browser)          your server (Docker, no GPU)                   CloudRift (rented on demand)
+ ┌──────────────────┐   :8188   ┌───────────────────────────────────┐   SSH    ┌──────────────────────────┐
+ │ ComfyUI          │─────────► │ ComfyUI (CPU)                     │  tunnel  │ GPU VM                   │
+ │ control panel    │──:8190──► │  ├ bridge: Run ─► GPU, results ◄─ │◄───────► │ ComfyUI, models, the same│
+ └──────────────────┘           │  └ power button                   │ (no open │ custom nodes             │
+                                │ controller: rents, sets up,       │  ports)  └──────────────────────────┘
+                                │  watches balance and idle time    │
+                                └───────────────────────────────────┘
+```
+
+- **Power button in ComfyUI** with a list of the GPUs that are free now, with memory, price and location.
+- **Missing models are fetched for you.** If a workflow links its models, as the official templates do, pressing Run downloads
+  them to the GPU first.
+- **Same custom nodes on both sides.** The nodes on your server are copied to the GPU at every start.
+- **Spending guards** that run on your server, not in a browser tab (see below).
+
+## Status
+
+Early, and built for one household first. What has been tried so far:
+
+| GPU | Price then | Ready after | Tried |
+|---|---|---|---|
+| V100 16 GB | $0.25/h | 3.4 to 3.9 min | SDXL image (20 s), short H.264 clip |
+| RTX PRO 6000 96 GB | $1.95/h | 2.8 min | Z-Image Turbo (7 s) |
+| RTX 4090 24 GB | $0.39/h | 29 min (one start), then 1.3 min resumed from its saved disk | Z-Image Turbo (25 s) |
+
+Be aware:
+
+- It works **only with CloudRift**.
+- This version has been installed from scratch on one server and used with rented **V100s**: log in, turn on, download a model,
+  make an image, turn off. That was before saved disks and the adjustable cutoff were added. Saved disks, the other two GPUs and the
+  video clip were tried only on the private version this was made from, and changing the cutoff only in tests.
+- **The idle guard and the balance guard have each ended one real session on their own.** The failed-setup and session-limit
+  guards are covered only by automated tests. Keep an eye on your first few sessions.
+- Large video models (Wan 2.2 14B, LTX) and the L40S have not been tried.
+- Resuming from a saved disk has worked once, on the private version with the same code: an RTX 4090 was ready in 1.3 minutes with its
+  20 GB of models, 16 hours after it had been turned off.
+
+## What protects your money
+
+| Guard | What it does |
+|---|---|
+| Balance floor | Checks your CloudRift balance every minute and terminates the GPU before it can fall below your cutoff: **$5** unless you change it, and as low as $0.01. Below it, the GPU cannot be turned on. |
+| Early warning | Warns **$2.50** above the cutoff ($7.50 by default), with the minutes left. |
+| Idle guard | Terminates the GPU after **30 minutes** without work, with a warning 5 minutes before. **Hold** pauses it. |
+| Failed setup | Terminates a GPU whose setup failed after 10 minutes, so you have time to retry. |
+| Unreachable GPU | Gives up on a machine that does not answer within 10 minutes, and can try another. |
+| Leftovers | Terminates any instance it started and lost track of. Your other CloudRift instances are only reported. |
+| Session limit | Optional maximum length (`MAX_SESSION_HOURS`, off by default). |
+
+To change the cutoff, use the balance card in the control panel, or **Change** in the power button's menu. A lower cutoff allows for
+longer runtime, but leaves less room if CloudRift's figures lag behind or cannot be read for a while. You are cautioned before
+saving one that leaves less than $0.50 to work with.
+
+> **The guards only work while your server is running and online.** If it loses power or its connection while a GPU is on, nothing
+> turns the GPU off until it is back. Keep only as much in your CloudRift account as you are prepared to lose, and be careful with
+> any automatic top-up. This software comes without warranty: you pay your own CloudRift bill.
+
+## Install
+
+You need:
+
+- a Linux server (x86-64) with [Docker and the compose plugin](https://docs.docker.com/engine/install/), and a user that can run
+  `docker`. It needs no GPU;
+- a [CloudRift](https://www.cloudrift.ai) account with some balance (about $6 to start an RTX PRO 6000 with the default
+  settings) and an API key from its console. Make a key just for this, so you can revoke it on its own.
+
+On the server:
+
+```bash
+git clone https://github.com/thebattlewithin/comfy-on-tap.git
+cd comfy-on-tap
+./setup.sh
+```
+
+The script asks for the address to listen on and for your API key, then builds and starts two containers. At the end it shows the
+addresses and where your control panel password is. To read it:
+
+```bash
+cat data/controller/secrets/panel_password
+```
+
+To choose your own password, put it in that file. It applies at once and logs everybody out.
+
+## Use
+
+1. Open ComfyUI at `http://YOUR-SERVER:8188` and load a template or your own workflow.
+2. Click the **power button** in the top bar, log in, pick a GPU and click **Turn on**. The button is amber while the GPU starts
+   and green when it is ready.
+3. Press **Run**. Missing models that the workflow links to are downloaded first, then it runs.
+4. Results appear in ComfyUI and are saved on the server in `data/output/cloudrift/`.
+5. Click the power button, then **Turn off**. If you forget, the idle guard does it.
+
+The control panel at `http://YOUR-SERVER:8190` also shows the log, costs and alerts, and can preload the models of official
+templates while the GPU starts.
+
+**Models live on the GPU machine only.** While the GPU is off, ComfyUI therefore shows every model as missing. That is expected. Each
+new machine downloads what it needs again, unless you resume:
+
+**Resume from a saved disk.** CloudRift usually keeps a machine's disk for a while after you turn it off, at no charge, and a new
+machine can start from it. ComfyUI and the models are then already there. Such disks are at the top of the GPU list as
+"Resume: ...". Treat it as a bonus: CloudRift promises about 10 minutes, and after that erases the disk when it needs the space. It
+also only works while that same machine is free. If the disk is gone or the machine is taken, nothing is rented and you can start
+normally.
+
+**Custom nodes:** install them with the Manager, or list them in `comfy/custom-nodes.txt`. Nodes that need CUDA to install go in
+`worker/worker-nodes.txt`. Two popular packs (VideoHelperSuite and KJNodes) are fetched from GitHub on the first start; remove them
+from the list if you do not want them.
+
+**Gated models:** put a Hugging Face or Civitai token in `data/controller/secrets/hf_token` or `civitai_token`.
+
+**Settings** are in `config.env`, with an explanation of each. Run `./setup.sh` after a change.
+
+### From your own computer (optional)
+
+`client/comfy-tap` is a command-line remote for macOS and Linux (Python 3, nothing to install):
+
+```bash
+client/comfy-tap login http://YOUR-SERVER:8190
+client/comfy-tap on
+client/comfy-tap floor 2.50      # the low-balance cutoff
+```
+
+On a Mac, `client/install-mac.sh user@YOUR-SERVER` also copies finished results to `~/ComfyUI Exports` every minute and shows the
+alerts as notifications.
+
+## Security
+
+- **Use it on a private network or VPN only. Do not open its ports to the internet.** Traffic is plain HTTP.
+- **The password protects everything that spends money**: turning the GPU on, choosing it, holding it, changing the cutoff. It also hides the
+  balance and the log.
+- **ComfyUI itself has no login.** Anyone who can reach port 8188 can see and change workflows and, *while the GPU is on*, run
+  jobs on it, which also keeps the idle guard from ending the session.
+- Custom nodes are code that runs on your server and on the GPU machine. Install only ones you trust.
+- The GPU machine opens no ports for ComfyUI; everything goes through one SSH connection. Every rental is a new machine, so its SSH
+  key is accepted on the first connection and checked after that.
+- Your CloudRift key stays on the server. Hugging Face and Civitai tokens, if you add them, are copied to the rented machine, and
+  removed from its disk when you turn it off, if it can still be reached. CloudRift may keep the rest of that disk for a while. You can
+  delete it under Volumes in their console.
+
+## If something goes wrong
+
+- **No power button in ComfyUI**: in a narrow window the toolbar cuts it off. Widen the window, or open the menu at the top left and
+  choose Extensions > GPU worker.
+- **"host not allowed"**: you opened the panel under a name it does not know. Add the name to `ALLOWED_HOSTS` in `config.env`.
+- **The GPU never becomes reachable**: it is terminated and that GPU and place are marked "failed" in the list. Pick another. Some
+  home routers also block repeated SSH connections; look for a block in the router's security log.
+- **"refused the controller's key"**: the machine probably needs its own public address. Check that `PUBLIC_IP=auto`.
+- **Nothing runs after a server reboot**, and Docker reports "cannot assign requested address": Docker started before the network had
+  its address. Run `docker compose up -d --force-recreate`. To prevent it, set `net.ipv4.ip_nonlocal_bind = 1` in
+  `/etc/sysctl.d/`.
+- **Logs**: in the control panel, or `docker compose logs`.
+
+## Update or remove
+
+Turn the GPU off first. Then, to update:
+
+```bash
+git pull && ./setup.sh
+```
+
+To remove it, **check in the CloudRift console that no instance is running**, because the guards stop with the containers:
+
+```bash
+docker compose down
+```
+
+Your workflows, results and keys stay in `data/` until you delete it. In the CloudRift console, delete the SSH key
+`comfy-on-tap-controller`, which the first rental adds to your account, and revoke the API key you made for this.
+
+## Development
+
+The controller uses only Python's standard library. The tests use a fake CloudRift and rent nothing:
+
+```bash
+python3 -m unittest discover tests
+```
+
+| Path | What it is |
+|---|---|
+| `controller/` | Rents and sets up the GPU, holds the tunnel, runs the guards, serves the control panel |
+| `custom_nodes/comfy-on-tap/` | The power button in ComfyUI |
+| `custom_nodes/comfy-on-tap-bridge/` | Sends Run to the GPU and brings the results back |
+| `comfy/` | The server's ComfyUI image and its custom nodes |
+| `worker/` | The setup script that runs on the GPU machine |
+| `client/` | Optional tools for your own computer |
+
+## License
+
+[MIT](LICENSE). ComfyUI and the custom nodes are downloaded during installation and have their own licenses. This project is not
+affiliated with Comfy Org or CloudRift.

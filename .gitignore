@@ -1,0 +1,9 @@
+# your settings, secrets and data
+config.env
+.env
+data/
+
+__pycache__/
+*.pyc
+.DS_Store
+._*

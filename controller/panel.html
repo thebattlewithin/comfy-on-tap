@@ -1,0 +1,448 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPU Worker Control</title>
+<style>
+:root {
+  --bg: #f6f7f9; --card: #ffffff; --ink: #1b1f24; --muted: #5f6b7a; --line: #e2e6eb;
+  --on: #1a7f37; --on-bg: #e6f4ea; --warn: #9a6700; --warn-bg: #fff4d6; --err: #cf222e; --err-bg: #ffe9ea;
+  --accent: #0969da; --btn: #eef1f4;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f1217; --card: #171b22; --ink: #e6e8eb; --muted: #9aa4b2; --line: #2a313b;
+    --on: #3fb950; --on-bg: #12261a; --warn: #d29922; --warn-bg: #2a220f; --err: #f85149; --err-bg: #2d1416;
+    --accent: #58a6ff; --btn: #222832;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 1100px; margin: 0 auto; padding: 20px 16px 60px; }
+header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+h1 { font-size: 20px; margin: 0; }
+h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 10px; }
+a { color: var(--accent); }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; min-width: 0; }
+.wide { grid-column: 1 / -1; }
+.badge { display: inline-block; padding: 2px 10px; border-radius: 99px; font-weight: 600; font-size: 12px; background: var(--btn); }
+.b-on { background: var(--on-bg); color: var(--on); } .b-starting, .b-stopping { background: var(--warn-bg); color: var(--warn); }
+.b-error { background: var(--err-bg); color: var(--err); }
+.power { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+button { font: inherit; border: 1px solid var(--line); background: var(--btn); color: var(--ink); border-radius: 8px; padding: 7px 14px; cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+button.big { font-size: 16px; font-weight: 700; padding: 12px 26px; border: 0; color: #fff; background: var(--on); }
+button.big.off { background: var(--err); }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; }
+.kv dt { color: var(--muted); } .kv dd { margin: 0; overflow-wrap: anywhere; }
+.big-num { font-size: 26px; font-weight: 700; }
+.muted { color: var(--muted); }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+[hidden] { display: none !important; }
+#login { max-width: 460px; margin: 40px auto; }
+input[type=password] { flex: 1; min-width: 160px; }
+input[type=number], input[type=search], input[type=password] { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--ink); }
+input[type=number] { width: 80px; }
+input[type=search] { flex: 1; min-width: 160px; }
+.alerts { list-style: none; margin: 0; padding: 0; max-height: 260px; overflow: auto; }
+.alerts li { border-left: 3px solid var(--line); padding: 4px 10px; margin-bottom: 6px; }
+.alerts li.warn { border-color: var(--warn); } .alerts li.error { border-color: var(--err); } .alerts li.info { border-color: var(--on); }
+.alerts small { color: var(--muted); }
+pre { margin: 0; max-height: 340px; overflow: auto; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tpl { max-height: 360px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+.tpl label { display: grid; grid-template-columns: auto 1fr auto; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); cursor: pointer; align-items: start; }
+.tpl label:last-child { border-bottom: 0; }
+.tpl .t { font-weight: 600; } .tpl .d { color: var(--muted); font-size: 12px; }
+.bar { height: 6px; background: var(--btn); border-radius: 3px; overflow: hidden; margin-top: 4px; }
+.bar > div { height: 100%; background: var(--accent); width: 0; }
+.banner { padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; display: none; }
+.banner.show { display: block; } .banner.warn { background: var(--warn-bg); color: var(--warn); } .banner.error { background: var(--err-bg); color: var(--err); }
+#toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--ink); color: var(--bg); padding: 8px 16px; border-radius: 8px; display: none; max-width: calc(100% - 32px); }
+code { font-size: 12px; overflow-wrap: anywhere; }
+dialog.ask { max-width: 420px; background: var(--card); color: var(--ink); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; }
+dialog.ask::backdrop { background: rgba(0,0,0,.5); }
+dialog.ask p { margin: 0 0 14px; }
+dialog.ask .primary, dialog.ask .danger { border: 0; color: #fff; font-weight: 600; background: var(--on); }
+dialog.ask .danger { background: var(--err); }
+.gpu-row { display: flex; gap: 6px; align-items: stretch; margin-bottom: 12px; }
+.gpu-row select { flex: 1; min-width: 0; }
+button.icon { padding: 6px 9px; line-height: 0; display: inline-flex; align-items: center; }
+button.icon.spin svg { animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>GPU worker for ComfyUI</h1>
+    <span id="phase" class="badge">…</span>
+    <span style="flex:1"></span>
+    <a id="comfyLink" href="#" target="_blank" rel="noopener">Open ComfyUI ↗</a>
+    <button id="logout" type="button">Log out</button>
+  </header>
+
+  <form id="login" class="card" hidden>
+    <h2>Log in</h2>
+    <p class="muted" style="margin-top:0">The password is in <code>data/controller/secrets/panel_password</code> on the server.</p>
+    <div class="row">
+      <input id="pw" type="password" autocomplete="current-password" aria-label="Control panel password" placeholder="Control panel password">
+      <button type="submit">Log in</button>
+    </div>
+  </form>
+
+  <div id="banner" class="banner"></div>
+
+  <div class="grid" id="main" hidden>
+    <section class="card">
+      <h2>Power</h2>
+      <label class="muted" for="gpuSel" style="display:block;margin-bottom:4px">GPU</label>
+      <div class="gpu-row">
+        <button id="gpuRefresh" class="icon" type="button" title="Refresh the GPU list" aria-label="Refresh the GPU list">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
+        </button>
+        <select id="gpuSel" style="font:inherit;padding:6px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--ink)"></select>
+      </div>
+      <div class="power">
+        <button id="powerBtn" class="big" disabled>Turn on</button>
+        <div>
+          <div id="detail" class="muted">…</div>
+          <div id="offer" class="muted"></div>
+        </div>
+      </div>
+      <dl class="kv" style="margin-top:14px" id="instKv"></dl>
+    </section>
+
+    <section class="card">
+      <h2>CloudRift balance</h2>
+      <div class="row" style="justify-content:space-between">
+        <div class="big-num" id="balance">…</div>
+        <a href="https://console.cloudrift.ai/console" target="_blank" rel="noopener">CloudRift Console ↗</a>
+      </div>
+      <dl class="kv" style="margin-top:8px" id="balKv"></dl>
+      <form style="margin-top:12px" id="floorForm">
+        <div class="row" style="flex-wrap:nowrap"><label for="floorIn">Turn off before balance falls below $</label><input id="floorIn" type="number" min="0.01" step="0.01" required></div>
+        <p class="muted" style="margin:8px 0" id="floorHint"></p>
+        <button type="submit">Save</button>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>Idle guard</h2>
+      <div class="row">
+        <span>Terminate after</span><input id="idleMin" type="number" min="0" step="5"><span>min idle</span>
+        <button id="idleSave">Save</button>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button data-hold="60">Hold 1 h</button><button data-hold="180">Hold 3 h</button><button data-hold="0">Clear hold</button>
+      </div>
+      <p class="muted" id="idleInfo" style="margin-bottom:0"></p>
+    </section>
+
+    <section class="card">
+      <h2>Worker</h2>
+      <dl class="kv" id="workerKv"><dt>State</dt><dd>off</dd></dl>
+      <div class="row" style="margin-top:10px"><button id="syncNodes" disabled>Sync custom nodes to worker</button></div>
+      <p class="muted" style="margin:8px 0 0">Custom nodes are copied at every start. Use this while the GPU is on, for nodes you added since.</p>
+    </section>
+
+    <section class="card wide">
+      <h2>Preload models from templates</h2>
+      <p class="muted" style="margin-top:0">Tick the official open-source templates whose models the worker should download while it
+        starts. You can skip this: when you press Run in ComfyUI, missing models from a template are downloaded first.
+        Every new worker downloads its models again (about 75–100 MB/s), unless you resume from a saved disk.</p>
+      <div class="row" style="margin-bottom:8px">
+        <input id="tplSearch" type="search" placeholder="Filter templates (e.g. wan, flux, ltx, video)">
+        <select id="tplType"><option value="">Image + video</option><option value="image">Image</option><option value="video">Video</option></select>
+        <span id="tplSel" class="muted"></span>
+        <button id="tplNow" disabled>Download to running worker</button>
+      </div>
+      <div class="tpl" id="tplList"><div class="muted" style="padding:10px">Loading templates…</div></div>
+    </section>
+
+    <section class="card wide" id="dlCard" style="display:none">
+      <h2>Downloads</h2>
+      <div id="dlList"></div>
+    </section>
+
+    <section class="card">
+      <h2>Alerts</h2>
+      <ul class="alerts" id="alerts"></ul>
+      <button id="clearAlerts" style="margin-top:8px">Clear</button>
+    </section>
+
+    <section class="card">
+      <h2>Last session</h2>
+      <dl class="kv" id="lastKv"><dt>—</dt><dd></dd></dl>
+      <h2 style="margin-top:16px">Other instances on the account</h2>
+      <div id="others" class="muted">None seen.</div>
+    </section>
+
+    <section class="card wide">
+      <h2>Log</h2>
+      <pre id="log"></pre>
+    </section>
+  </div>
+</main>
+<div id="toast"></div>
+<script>
+const $ = (id) => document.getElementById(id);
+const money = (c) => c == null ? "?" : "$" + (c / 100).toFixed(2);
+const gb = (b) => b == null ? "?" : (b / 1e9).toFixed(1) + " GB";
+const dur = (s) => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60); return h ? `${h} h ${m} min` : `${m} min`; };
+const when = (t) => t ? new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "—";
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+let loggedIn = false;
+function showLogin(needed) {
+  const was = loggedIn;
+  loggedIn = !needed;
+  $("login").hidden = !needed;
+  $("main").hidden = $("logout").hidden = $("comfyLink").hidden = needed;
+  if (needed) $("banner").className = "banner";
+  if (loggedIn && !was) start();
+}
+let S = null, templates = [], selected = new Set();
+try { selected = new Set(JSON.parse(localStorage.getItem("preload") || "[]")); } catch {}
+
+function toast(msg) { const t = $("toast"); t.textContent = msg; t.style.display = "block"; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", 5000); }
+async function post(path, body) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Comfy-On-Tap": "1" }, body: JSON.stringify(body || {}) });
+  const j = await r.json().catch(() => ({}));
+  toast(j.message || (r.ok ? "Done" : "Failed"));
+  refresh();
+  return j;
+}
+// The example is 10% of the reported balance; it is left out when that is not lower than the current cutoff.
+function cutoffHint(b) {
+  const example = b.cents == null ? 0 : Math.round(b.cents * 0.1);
+  return `Minimum $0.01. A lower cutoff ${example >= 1 && example < b.floor_cents ? `(e.g. ${money(example)}) ` : ""}allows for longer runtime, `
+    + "but leaves less room if CloudRift's figures lag behind.";
+}
+// What to ask before saving a cutoff that leaves too little to work with: [text, button] or null.
+function cutoffCaution(dollars) {
+  const b = S.balance, left = b.effective_cents, cutoff = Math.round(dollars * 100);
+  if (left == null) return null;
+  if (S.instance && left - b.margin_cents < cutoff) return [`About ${money(left)} is left, so a cutoff of ${money(cutoff)} turns the GPU off now.`, "Save and turn off"];
+  if (left <= cutoff) return [`Caution: your balance (${money(left)}) is not above this cutoff, so the GPU cannot be turned on until you top up or lower the cutoff.`, "Save anyway"];
+  if (left - cutoff < 50) return [`Caution: this cutoff is only ${money(left - cutoff)} below your balance (${money(left)}). It may stop the GPU worker before any work can be performed.`, "Save anyway"];
+  return null;
+}
+
+let floorEdited = false;          // keep a cutoff that is being typed
+function kv(el, rows) { el.innerHTML = rows.filter(Boolean).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join(""); }
+
+function render(s) {
+  const p = s.phase;
+  showLogin(!!s.login_required);
+  $("phase").textContent = { on: "ON", off: "OFF", starting: "STARTING", stopping: "STOPPING", error: "SETUP FAILED" }[p] || p;
+  $("phase").className = "badge b-" + p;
+  if (s.login_required) { S = null; return; }
+  S = s;
+  $("comfyLink").href = s.config.comfy_public_url;
+  $("detail").textContent = s.detail || "";
+  const btn = $("powerBtn");
+  const running = p !== "off";
+  btn.textContent = p === "error" ? "Retry setup" : running ? "Turn off" : "Turn on";
+  btn.className = "big" + (running && p !== "error" ? " off" : "");
+  btn.disabled = p === "stopping" || !s.api_key_present;
+  const o = s.offer;
+  $("offer").textContent = !running && o ? `${o.disk_id ? `Will resume from the disk saved ${dayOf(o.saved_at)}:` : "Will rent"} ${o.brand} ${o.name} in ${o.datacenter}: ${o.vram_gib} GB VRAM, ${o.vcpu} vCPU, ${o.ram_gib} GB RAM, ${o.disk_gb} GB disk, ${money(o.cost_per_hour_cents)}/h` :
+    (!running ? (s.gpu_choice === "auto" ? `No ${s.config.gpu_match} is free under ${money(s.config.max_price)}/h. Pick a GPU above.`
+      : s.gpu_choice === "cheapest" ? `No GPU is free under ${money(s.config.max_price)}/h right now.`
+      : s.gpu_choice.startsWith("disk:") ? (diskSoon(s) ? "CloudRift is still saving that disk. It should be back in this list in a minute or two."
+        : "That saved disk cannot be used right now. Pick a GPU above for a normal start.")
+      : "The chosen GPU is not free right now. Pick another.") : "");
+  renderGpuSelect(s, running);
+  const i = s.instance;
+  kv($("instKv"), i ? [["Instance", `<code>${esc(i.id)}</code>`], ["Type", esc(i.type)], ["Rate", money(i.cost_per_hour_cents) + "/h"],
+    ["Up", dur(i.uptime_s)], ["Cost so far", "≈ " + money(i.cost_so_far_cents)], ["CloudRift status", esc(i.status || "…")]] : []);
+
+  const b = s.balance;
+  $("balance").textContent = money(b.effective_cents ?? b.cents);
+  kv($("balKv"), [["Reported", money(b.cents)], b.pending_cents < 0 ? ["Pending charges", money(-b.pending_cents)] : null,
+    ["Warn below", money(b.warn_cents)],
+    b.runway_minutes != null ? ["Runway", `≈ ${dur(b.runway_minutes * 60)} until auto-off`] : null,
+    ["Checked", when(b.checked_at)], b.error ? ["Error", `<span style="color:var(--err)">${esc(b.error)}</span>`] : null]);
+
+  if (!floorEdited && document.activeElement !== $("floorIn")) $("floorIn").value = (b.floor_cents / 100).toFixed(2);
+  $("floorHint").textContent = cutoffHint(b);
+
+  const ban = $("banner");
+  const lowNow = b.effective_cents != null && b.effective_cents < b.floor_cents;
+  if (!s.api_key_present) { ban.className = "banner show error"; ban.textContent = "No CloudRift API key on the server yet. See README → Install."; }
+  else if (lowNow) { ban.className = "banner show error"; ban.textContent = `Balance ${money(b.effective_cents)} is below ${money(b.floor_cents)}: the GPU cannot be turned on until you top up or lower the cutoff.`; }
+  else if (b.effective_cents != null && b.effective_cents < b.warn_cents) { ban.className = "banner show warn"; ban.textContent = `Balance is low (${money(b.effective_cents)}). The worker is terminated automatically before it reaches ${money(b.floor_cents)}.`; }
+  else ban.className = "banner";
+
+  if (document.activeElement !== $("idleMin")) $("idleMin").value = s.idle.minutes ?? 30;
+  const hold = s.idle.hold_until && s.idle.hold_until > s.now ? `Hold until ${when(s.idle.hold_until)}. ` : "";
+  const busy = s.idle.busy.length ? `Busy (${s.idle.busy.join(", ")}). ` : "";
+  $("idleInfo").textContent = p === "on" ? `${hold}${busy}Idle for ${dur(s.idle.idle_for_s)}.` : s.idle.minutes ? "Applies while the worker is on." : "Idle guard is off.";
+
+  const w = s.worker;
+  kv($("workerKv"), w ? [["GPU", esc(w.gpu)], ["VRAM", `${((w.vram_total - w.vram_free) / 2 ** 30).toFixed(1)} / ${(w.vram_total / 2 ** 30).toFixed(0)} GiB`],
+    ["ComfyUI", esc(w.comfyui_version)], ["Queue", `${w.queue_running} running, ${w.queue_pending} pending`],
+    w.error ? ["Tunnel", `<span style="color:var(--warn)">${esc(w.error)}</span>`] : ["Tunnel", "up"]] : [["State", p === "on" ? "connecting…" : "not running"]]);
+  $("syncNodes").disabled = p !== "on";
+  $("tplNow").disabled = p !== "on" || !selected.size;
+
+  const dls = s.downloads.filter((d) => d.state !== "done" || s.now - d.created < 1800);
+  $("dlCard").style.display = dls.length ? "" : "none";
+  $("dlList").innerHTML = dls.reverse().map((d) => {
+    const pct = d.bytes_total ? Math.min(100, 100 * d.bytes_done / d.bytes_total) : (d.state === "done" ? 100 : 0);
+    return `<div style="margin-bottom:10px"><div class="row"><b>${esc(d.state)}</b><span class="muted">${esc(d.source)} · ${d.done_files}/${d.items.length} files · ${gb(d.bytes_done)} of ${gb(d.bytes_total)}</span></div>
+      <div class="muted" style="font-size:12px">${d.items.map((m) => esc(m.directory + "/" + m.name)).join(", ")}</div>
+      ${d.error ? `<div style="color:var(--err)">${esc(d.error)}</div>` : ""}<div class="bar"><div style="width:${pct}%"></div></div></div>`;
+  }).join("");
+
+  $("alerts").innerHTML = s.alerts.slice().reverse().map((a) => `<li class="${esc(a.level)}"><b>${esc(a.title)}</b> <small>${new Date(a.ts * 1000).toLocaleString()}</small><br>${esc(a.text)}</li>`).join("") || '<li class="muted">No alerts.</li>';
+  const l = s.last_session;
+  kv($("lastKv"), l ? [["Type", esc(l.type)], ["Length", dur(l.hours * 3600)], ["Cost", "≈ " + money(l.cost_cents)], ["Ended", new Date(l.ended * 1000).toLocaleString()], ["Reason", esc(l.reason)]] : [["—", ""]]);
+  $("others").innerHTML = s.others.length ? s.others.map((x) => `<div>${esc(x.name || x.id)} · ${esc(x.type)} · ${money(x.cost_per_hour_cents)}/h · ${esc(x.status)}</div>`).join("") : "None seen.";
+}
+
+function failedNote(f) {
+  if (!f) return "";
+  const n = f.good_needed ?? 0;
+  return ` ⚠ failed ${new Date(f.ts * 1000).toLocaleDateString([], { month: "short", day: "numeric" })} · clears after ${n} more good session${n === 1 ? "" : "s"}`;
+}
+function offerLabel(o) {
+  return `${o.brand} · ${o.vram_gib} GB · ${money(o.cost_per_hour_cents)}/h · ${o.datacenter} · ${o.name}${failedNote(o.failed)}`;
+}
+// A disk that an earlier worker left on its machine: starting from it skips what is already installed and downloaded.
+const dayOf = (ts) => new Date(ts * 1000).toLocaleDateString([], { month: "short", day: "numeric" });
+function diskLabel(d) {
+  return `Resume: ${d.brand}${d.vram_gib ? ` · ${d.vram_gib} GB · ${money(d.cost_per_hour_cents)}/h` : ""} · saved ${dayOf(d.saved_at)}${d.free ? "" : " (machine busy now)"}`;
+}
+// A chosen disk is not in the list while it is in use, for a moment after that, and when CloudRift has erased it.
+const diskSoon = (s) => s.now - (s.last_session?.ended || 0) < 180;
+const missingChoice = (c, s) => (c.startsWith("disk:") ? `Saved disk (${s.phase !== "off" ? "in use" : diskSoon(s) ? "back in a minute or two" : "no longer there"})` : `${c.replace("|", " in ")} (not free now)`);
+let gpuKey = "";
+function renderGpuSelect(s, running) {
+  const sel = $("gpuSel");
+  const opts = (s.disks || []).map((d) => [`disk:${d.disk_id}`, diskLabel(d), !d.free]).concat(
+    [["cheapest", "Auto: cheapest available"], ["auto", `Auto: ${s.config.gpu_match}`]],
+    (s.offers || []).map((o) => [`${o.name}|${o.datacenter}`, offerLabel(o)]));
+  if (!opts.some(([v]) => v === s.gpu_choice)) opts.push([s.gpu_choice, missingChoice(s.gpu_choice, s)]);
+  const key = JSON.stringify(opts) + s.gpu_choice;
+  if (key !== gpuKey && document.activeElement !== sel) {
+    gpuKey = key;
+    sel.innerHTML = opts.map(([v, l, off]) => `<option value="${esc(v)}" ${off && v !== s.gpu_choice ? "disabled" : ""}>${esc(l)}</option>`).join("");
+    sel.value = s.gpu_choice;
+  }
+  sel.disabled = running;
+}
+$("gpuSel").onchange = (e) => post("/api/gpu", { choice: e.target.value });
+async function refresh() {
+  try {
+    render(await (await fetch("/api/status")).json());
+  } catch (e) { $("detail").textContent = "Controller not reachable: " + e; }
+}
+async function refreshOffers() {
+  if (!loggedIn) return;
+  try { await fetch("/api/offers?refresh=1"); refresh(); } catch {}
+}
+$("gpuRefresh").onclick = async () => {
+  const b = $("gpuRefresh");
+  if (b.disabled) return;
+  b.disabled = true; b.classList.add("spin");
+  try {
+    const j = await (await fetch("/api/offers?refresh=1")).json();
+    gpuKey = "";
+    await refresh();
+    toast(j.error ? `GPU list: ${j.error}` : `GPU list updated: ${j.offers.length} free`);
+  } catch (e) {
+    toast("Could not refresh the GPU list: " + e);
+  } finally {
+    b.disabled = false; b.classList.remove("spin");
+  }
+};
+async function refreshLog() {
+  if (!loggedIn) return;
+  try {
+    const j = await (await fetch("/api/log?n=400")).json();
+    const el = $("log"), atEnd = el.scrollTop + el.clientHeight >= el.scrollHeight - 20;
+    el.textContent = j.lines.join("\n");
+    if (atEnd) el.scrollTop = el.scrollHeight;
+  } catch {}
+}
+function renderTemplates() {
+  const q = $("tplSearch").value.toLowerCase(), ty = $("tplType").value;
+  const list = templates.filter((t) => (!ty || t.type === ty) && (!q || (t.title + " " + t.name + " " + t.models.join(" ") + " " + t.tags.join(" ") + " " + t.category).toLowerCase().includes(q)));
+  $("tplList").innerHTML = list.map((t) => `<label><input type="checkbox" data-n="${esc(t.name)}" ${selected.has(t.name) ? "checked" : ""}>
+    <span><span class="t">${esc(t.title)}</span> <span class="muted">· ${esc(t.category)}</span><br><span class="d">${esc(t.description)}</span></span>
+    <span class="muted">${t.size ? gb(t.size) : ""}</span></label>`).join("") || '<div class="muted" style="padding:10px">No match.</div>';
+  const tot = templates.filter((t) => selected.has(t.name)).reduce((a, t) => a + (t.size || 0), 0);
+  $("tplSel").textContent = selected.size ? `${selected.size} selected, up to ${gb(tot)}` : "";
+}
+$("tplList").addEventListener("change", (e) => {
+  const n = e.target.dataset.n; if (!n) return;
+  e.target.checked ? selected.add(n) : selected.delete(n);
+  try { localStorage.setItem("preload", JSON.stringify([...selected])); } catch {}
+  renderTemplates(); if (S) render(S);
+});
+$("tplSearch").addEventListener("input", renderTemplates);
+$("tplType").addEventListener("change", renderTemplates);
+$("tplNow").onclick = () => post("/api/models/ensure", { templates: [...selected], source: "panel" });
+// Asks inside the page: embedded browsers and some apps answer the browser's own confirm() with "Cancel" without showing it.
+function ask(text, okLabel, danger) {
+  return new Promise((resolve) => {
+    const d = document.createElement("dialog");
+    d.className = "ask";
+    d.innerHTML = `<form method="dialog"><p></p><div class="row"><button value="ok" class="${danger ? "danger" : "primary"}"></button>
+      <button value="cancel" autofocus>Cancel</button></div></form>`;
+    d.querySelector("p").textContent = text;
+    d.querySelector("button").textContent = okLabel;
+    d.addEventListener("keydown", (e) => e.stopPropagation());
+    d.addEventListener("close", () => { resolve(d.returnValue === "ok"); d.remove(); });
+    document.body.appendChild(d);
+    d.showModal();
+  });
+}
+
+$("powerBtn").onclick = async () => {
+  if (!S) return;
+  if (S.phase === "off" || S.phase === "error") {
+    const o = S.offer;
+    const what = o ? `${o.brand} (${o.vram_gib} GB) at ${money(o.cost_per_hour_cents)}/h` : "the chosen GPU";
+    if (S.phase === "off" && !(await ask(`${o?.disk_id ? "Resume the saved" : "Rent"} ${what}? It bills until it is turned off (idle guard: ${S.idle.minutes} min).`, o?.disk_id ? "Resume it" : "Rent it"))) return;
+    post("/api/on", { preload: [...selected] });
+  } else if (await ask("Terminate the GPU worker? Your outputs on the server are kept. CloudRift may keep its disk for a while, so you can resume from it later, but do not count on that.", "Terminate", true)) {
+    post("/api/off");
+  }
+};
+$("floorIn").addEventListener("input", () => (floorEdited = true));
+$("floorForm").onsubmit = async (e) => {
+  e.preventDefault();
+  if (!S) return;
+  const dollars = Number($("floorIn").value), caution = cutoffCaution(dollars);
+  if (caution && !(await ask(...caution, true))) {
+    floorEdited = false;
+    $("floorIn").value = (S.balance.floor_cents / 100).toFixed(2);       // show what is saved
+    return;
+  }
+  if ((await post("/api/floor", { dollars })).ok) floorEdited = false;
+};
+$("idleSave").onclick = () => post("/api/idle", { minutes: Number($("idleMin").value) });
+document.querySelectorAll("[data-hold]").forEach((b) => b.onclick = () => post("/api/hold", { minutes: Number(b.dataset.hold) }));
+$("syncNodes").onclick = () => post("/api/nodes/sync");
+$("clearAlerts").onclick = () => post("/api/alerts/clear");
+$("login").onsubmit = async (e) => {
+  e.preventDefault();
+  await post("/api/login", { password: $("pw").value });
+  $("pw").value = "";
+};
+$("logout").onclick = () => post("/api/logout");
+async function start() {          // runs after each login
+  refreshOffers(); refreshLog();
+  try { const j = await (await fetch("/api/templates")).json(); templates = (j.templates || []).sort((a, b) => (b.date || "").localeCompare(a.date || "")); renderTemplates(); }
+  catch { $("tplList").innerHTML = '<div class="muted" style="padding:10px">Templates are not available (is the ComfyUI container up?).</div>'; }
+}
+refresh();
+setInterval(refresh, 3000);
+setInterval(refreshLog, 4000);
+setInterval(refreshOffers, 60000);
+</script>
+</body>
+</html>
