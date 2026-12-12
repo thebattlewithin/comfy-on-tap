@@ -1,3 +1,5 @@
+# Copyright (C) 2026 thebattlewithin
+# SPDX-License-Identifier: AGPL-3.0-only
 """CloudRift (https://www.cloudrift.ai): full Ubuntu VMs with NVIDIA GPUs.
 
 API description: https://api.cloudrift.ai/api-docs/openapi.json. Every call is a POST with {"version", "data"}.

@@ -1,3 +1,5 @@
+// Copyright (C) 2026 thebattlewithin
+// SPDX-License-Identifier: AGPL-3.0-only
 // comfy-on-tap: a power button in ComfyUI's top bar for the rented GPU worker.
 // Click it for status, balance, on/off, hold, and "download this workflow's models".
 // The controller (port 8190) does the work; these calls go through /ontap/* on this server.

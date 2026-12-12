@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 thebattlewithin
+# SPDX-License-Identifier: AGPL-3.0-only
 # Starts the always-on ComfyUI. Before that it clones the custom nodes listed in /config/custom-nodes.txt
 # (once, into the persistent custom_nodes folder) and installs every custom node's Python
 # requirements (fast when they are already there; the venv lives in the image, so after a rebuild

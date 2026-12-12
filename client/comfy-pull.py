@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 thebattlewithin
+# SPDX-License-Identifier: AGPL-3.0-only
 """comfy-pull: copies finished ComfyUI outputs from the server to a folder on this Mac and shows the GPU
 controller's alerts (low balance, idle shutdown, ...) as macOS notifications.
 

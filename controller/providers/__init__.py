@@ -1,3 +1,5 @@
+# Copyright (C) 2026 thebattlewithin
+# SPDX-License-Identifier: AGPL-3.0-only
 """The provider layer: all the controller knows about the company that rents out the GPU.
 
 The controller decides what to rent and when to end it. A provider only lists, rents, reads and ends machines, and

@@ -1,3 +1,5 @@
+# Copyright (C) 2026 thebattlewithin
+# SPDX-License-Identifier: AGPL-3.0-only
 """Tests of the provider layer (controller/providers). Nothing is rented.
 
   * Promises: what every provider must do. Add a new one to PROVIDERS below.

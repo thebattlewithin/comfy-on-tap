@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 thebattlewithin
+# SPDX-License-Identifier: AGPL-3.0-only
 # Turns a fresh CloudRift Ubuntu 24.04 GPU VM into a headless ComfyUI worker.
 # Run ON the VM (the controller copies this here and runs it over SSH).
 #

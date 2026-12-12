@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 thebattlewithin
+# SPDX-License-Identifier: AGPL-3.0-only
 # Installs or updates comfy-on-tap on this server. Safe to run again: it keeps your settings, key and password.
 #
 #   ./setup.sh             first run: asks for an address and your CloudRift API key; then builds and starts

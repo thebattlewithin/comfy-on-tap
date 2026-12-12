@@ -211,5 +211,10 @@ CloudRift is the only provider so far, but the rest of the code does not depend 
 
 ## License
 
-[MIT](LICENSE). ComfyUI and the custom nodes are downloaded during installation and have their own licenses. This project is not
-affiliated with Comfy Org or CloudRift.
+Copyright (C) 2026 thebattlewithin. [GNU AGPL, version 3](LICENSE) (AGPL-3.0-only). In short: you may use, change and share it, also
+commercially. If you pass on a changed version, or let others use one over a network, you must offer them its source code under the
+same license. It comes without any warranty. (The versions published on December 12, 2026 up to commit `8a3259b` were under the MIT
+license.)
+
+ComfyUI and the custom nodes are downloaded during installation and have their own licenses. This project is not affiliated with
+Comfy Org or CloudRift.

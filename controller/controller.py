@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 thebattlewithin
+# SPDX-License-Identifier: AGPL-3.0-only
 """comfy-on-tap controller: the rented GPU side of an always-on ComfyUI server.
 
 It runs in its own container next to the ComfyUI container and

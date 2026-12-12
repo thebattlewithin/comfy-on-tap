@@ -1,3 +1,5 @@
+# Copyright (C) 2026 thebattlewithin
+# SPDX-License-Identifier: AGPL-3.0-only
 """comfy-on-tap bridge: runs this ComfyUI's workflows on the rented GPU worker.
 
 While the controller's SSH tunnel to the worker is up, workflows queued in this

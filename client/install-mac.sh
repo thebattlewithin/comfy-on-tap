@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 thebattlewithin
+# SPDX-License-Identifier: AGPL-3.0-only
 # Optional. Installs the Mac side of comfy-on-tap:
 #   * comfy-pull (copies finished outputs from the server to ~/ComfyUI Exports and shows the
 #     GPU controller's alerts as notifications), run by launchd every minute

@@ -1,3 +1,5 @@
+# Copyright (C) 2026 thebattlewithin
+# SPDX-License-Identifier: AGPL-3.0-only
 """Tests of the controller's login and money guards, against a fake CloudRift. Nothing is rented.
 
     python3 -m unittest discover tests          (Python 3.9 or newer; no packages needed)

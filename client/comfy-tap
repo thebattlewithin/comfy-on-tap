@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 thebattlewithin
+# SPDX-License-Identifier: AGPL-3.0-only
 """comfy-tap: control the GPU worker from a terminal (macOS or Linux).
 
   comfy-tap login URL     save the control panel address and password, e.g. http://my-server:8190

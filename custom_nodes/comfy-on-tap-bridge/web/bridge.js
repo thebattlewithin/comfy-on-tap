@@ -1,3 +1,5 @@
+// Copyright (C) 2026 thebattlewithin
+// SPDX-License-Identifier: AGPL-3.0-only
 // Remote GPU worker: sends this ComfyUI's Run button to the remote GPU.
 // The routing happens in api.fetchApi, which every frontend call goes through:
 //   POST /prompt        -> /cloudrift/prompt   (runs on the worker; results come back here)

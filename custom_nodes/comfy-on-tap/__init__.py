@@ -1,3 +1,5 @@
+# Copyright (C) 2026 thebattlewithin
+# SPDX-License-Identifier: AGPL-3.0-only
 """comfy-on-tap: GPU power button for an always-on ComfyUI server.
 
 Adds a power button to ComfyUI's top bar (web/power.js) and proxies a few routes to the
