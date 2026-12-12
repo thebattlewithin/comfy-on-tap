@@ -305,6 +305,16 @@ class MoneyGuards(Base):
         self.assertEqual(self.cloud.rented, 0)
 
 
+class FirstStart(Base):
+    def test_a_new_install_starts_with_the_cheapest_gpu_and_a_choice_is_kept(self):
+        ctl.STATE_FILE.unlink(missing_ok=True)
+        ctl.init_state()
+        self.assertEqual(ctl.st_get("gpu_choice"), "cheapest")
+        ctl.set_state(gpu_choice="auto")
+        ctl.init_state()
+        self.assertEqual(ctl.st_get("gpu_choice"), "auto")
+
+
 class SavedDisks(Base):
     """Starting a worker from the disk that an earlier one left behind."""
     def setUp(self):

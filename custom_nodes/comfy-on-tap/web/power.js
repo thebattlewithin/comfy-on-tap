@@ -75,7 +75,7 @@ const diskSoon = (s) => s.now - (s.last_session?.ended || 0) < 180;
 const missingChoice = (c, s) => (c.startsWith("disk:") ? `Saved disk (${s.phase !== "off" ? "in use" : diskSoon(s) ? "back in a minute or two" : "no longer there"})` : `${c.replace("|", " in ")} (not free now)`);
 
 function render() {
-  if (!pop || !S || selecting) return;
+  if (!pop || !S || listInUse()) return;
   if (S.login_required) return renderLogin();
   const p = S.phase, i = S.instance, b = S.balance, w = S.worker;
   const on = p === "on" || p === "starting" || p === "error";
@@ -130,9 +130,7 @@ function render() {
   pop.querySelectorAll("button[data-a]").forEach((el) => (el.onclick = () => act(el.dataset.a)));
   const sel = pop.querySelector(".ontap-gpu");
   if (sel) {
-    sel.onfocus = () => (selecting = true);
-    sel.onblur = () => (selecting = false);
-    sel.onchange = async () => { selecting = false; await call("gpu", { choice: sel.value }); };
+    sel.onchange = async () => { sel.blur(); await call("gpu", { choice: sel.value }); };
   }
   const rb = pop.querySelector(".ontap-refresh");
   if (rb) rb.onclick = refreshOffers;
@@ -158,7 +156,13 @@ function renderLogin() {
     input.value = "";
   };
 }
-let selecting = false;   // do not redraw the menu while its dropdown is open
+// Do not redraw the menu while its GPU list is in use: that would close the list. Ask the page each time instead of
+// keeping track with focus and blur events: Firefox and Safari send no blur when the menu is closed with the list
+// focused, and the menu then stayed blank until the page was reloaded.
+function listInUse() {
+  const sel = pop?.querySelector(".ontap-gpu");
+  return !!sel && document.activeElement === sel;
+}
 let refreshingOffers = false;
 const REFRESH_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>`;
 

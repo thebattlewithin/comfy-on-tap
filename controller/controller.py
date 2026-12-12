@@ -161,7 +161,7 @@ PROVIDER = providers.load(_env("PROVIDER") or "cloudrift", secrets=SECRETS, env=
 # ============================================================================= state
 _state_lock = threading.RLock()
 STATE = {}
-DEFAULT_STATE = {"phase": "off", "detail": "", "alerts": [], "idle_minutes": C["idle_minutes"],
+DEFAULT_STATE = {"gpu_choice": "cheapest", "phase": "off", "detail": "", "alerts": [], "idle_minutes": C["idle_minutes"],
                  "idle_action": "terminate", "local_port": TUNNEL_PORT}
 INSTANCE_KEYS = ("instance_id", "instance_type", "cost_per_hour_cents", "rented_at", "host", "ssh_port",
                  "user", "setup_done", "ready_at", "failure_at", "datacenter", "terminate_requested_at",

@@ -72,8 +72,8 @@ You need:
 
 - a Linux server (x86-64) with [Docker and the compose plugin](https://docs.docker.com/engine/install/), and a user that can run
   `docker`. It needs no GPU;
-- a [CloudRift](https://www.cloudrift.ai) account with some balance (about $6 to start an RTX PRO 6000 with the default
-  settings) and an API key from its console. Make a key just for this, so you can revoke it on its own.
+- a [CloudRift](https://www.cloudrift.ai) account with some balance (with the default settings, about $5.10 to start the
+  cheapest GPU and $6 for an RTX PRO 6000) and an API key from its console. Make a key just for this, so you can revoke it on its own.
 
 On the server:
 

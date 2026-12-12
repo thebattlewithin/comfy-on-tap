@@ -15,10 +15,10 @@ fi
 
 if [ ! -f config.env ]; then
   ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
-  read -r -p "Address to listen on [${ip:-127.0.0.1}]: " answer
+  read -r -p "Address to listen on [${ip:-127.0.0.1}]: " answer || die "the first setup asks a few questions: run it in a terminal"
   ip="${answer:-${ip:-127.0.0.1}}"
   case "$ip" in *[!0-9.]*|'') die "that is not an IPv4 address: $ip";; esac
-  read -r -p "Host name or address you will type in the browser [$ip]: " answer
+  read -r -p "Host name or address you will type in the browser [$ip]: " answer || die "the first setup asks a few questions: run it in a terminal"
   name="${answer:-$ip}"
   case "$name" in *[!A-Za-z0-9.-]*) die "that is not a host name: $name";; esac
   tz="$(cat /etc/timezone 2>/dev/null || echo Etc/UTC)"
@@ -39,7 +39,7 @@ chmod 700 "$data"/controller/{secrets,ssh}
 
 key="$data/controller/secrets/cloudrift_api_key"
 if [ ! -s "$key" ]; then
-  read -r -s -p "CloudRift API key (not shown; Enter to add it later): " answer; echo
+  read -r -s -p "CloudRift API key (not shown; Enter to add it later): " answer || echo "no answer (not in a terminal?); put the key in $key later"; echo
   if [ -n "$answer" ]; then (umask 077; printf '%s\n' "$answer" > "$key"); echo "saved to $key"; fi
 fi
 [ "${1:-}" != prepare ] || { echo "prepared; run ./setup.sh to build and start"; exit 0; }
