@@ -413,14 +413,14 @@ app.registerExtension({
   name: "comfy-on-tap.power",
   actionBarButtons: [
     {
-      icon: "icon-[lucide--power]",
+      icon: "pi pi-power-off",   // PrimeIcons come with ComfyUI in full; of the lucide icons, only those it uses itself
       label: "GPU",
       tooltip: LABEL,
       onClick: () => togglePopover(),
     },
   ],
   // The same menu without the button, for windows too narrow to show it: Extensions > GPU worker.
-  commands: [{ id: "comfy-on-tap.power", label: LABEL, icon: "icon-[lucide--power]", function: () => togglePopover() }],
+  commands: [{ id: "comfy-on-tap.power", label: LABEL, icon: "pi pi-power-off", function: () => togglePopover() }],
   menuCommands: [{ path: ["Extensions"], commands: ["comfy-on-tap.power"] }],
   async setup() {
     try {
