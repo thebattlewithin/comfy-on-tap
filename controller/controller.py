@@ -407,24 +407,56 @@ def place_name(dc):
     return PROVIDER.place(dc) if dc else None
 
 
+OLD_GPU = re.compile(r"\b(V100|P100|P40|P4)\b", re.I)      # no bfloat16, which most image and video models since FLUX are made for
+
+
+def usable_gib(vram_gib):
+    return 0.97 * vram_gib                   # the driver keeps some: a "32 GB" RTX 5090 has 31.4
+
+
+def spill_gib(o, need):
+    """How many GiB of the workflow's hardest step do not fit in the GPU's memory. ComfyUI keeps those in the machine's normal
+    memory and moves them back and forth all the time, which is slow. 0 = it fits; None = not known."""
+    if not need or not need["peak_gib"] or not o.get("vram_gib"):
+        return None
+    return round(max(0.0, need["peak_gib"] - usable_gib(o["vram_gib"])), 1)
+
+
 def fit(o, need):
-    """Does the workflow suit this machine? 'no': its models do not fit on the disk. 'tight': the largest one is bigger
-    than the GPU's memory; ComfyUI can keep part of it in normal memory, which is slower and may fail. Otherwise None.
-    An estimate from file sizes: what a workflow really uses also depends on its settings."""
+    """Does the workflow suit this machine? 'no': its models do not fit on the disk. 'tight': part of a model would spill
+    into normal memory (spill_gib). 'all': everything fits in the GPU's memory together, so nothing is reloaded between steps
+    or runs. Otherwise None: each step fits by itself. An estimate from file sizes (memory_need)."""
     if not need:
         return None
     if not o.get("disk_id") and o.get("disk_gb") and need["bytes"] / 1e9 + 40 > o["disk_gb"]:      # 40: system, ComfyUI, results
         return "no"
-    if o.get("vram_gib") and need["largest"] and need["largest"]["bytes"] > 0.95 * o["vram_gib"] * 2**30:
-        return "tight"
-    return None
+    if spill_gib(o, need) is None:
+        return None
+    return "tight" if spill_gib(o, need) else "all" if need["all_gib"] <= usable_gib(o["vram_gib"]) else None
+
+
+def old_for(o, need):
+    return bool(need and need["modern"] and OLD_GPU.search(o.get("brand") or ""))
+
+
+def recommend(offs, need):
+    """The cheapest GPU on which no model spills out of the GPU's memory, and, if that is another one, the cheapest that holds
+    all models at once. If none is big enough: the one that spills least. Within the price cap."""
+    key = lambda o: f"{o['name']}|{o['datacenter']}"
+    ranked = [o for o in auto_order([o for o in offs if o.get("cheap_ok")], "cheapest", need) if not o.get("failed")]
+    if not need or not need["peak_gib"] or not ranked:
+        return None
+    best = ranked[0]
+    everything = next((o for o in ranked if fit(o, need) == "all" and not o.get("slow") and not old_for(o, need)), None)
+    return {"choice": key(best), "spill_gib": spill_gib(best, need), "holds_all": fit(best, need) == "all",
+            "all_choice": key(everything) if everything and fit(best, need) != "all" else None}
 
 
 def auto_order(offs, choice, need):
     """The order in which the Auto choices rent. Also used for the price shown before turning on, so that both agree."""
     types = C["instance_types"] if choice != "cheapest" else []
     return sorted((o for o in offs if fit(o, need) != "no"), key=lambda o: (
-        bool(o.get("failed")), fit(o, need) == "tight", bool(o.get("slow")),
+        bool(o.get("failed")), spill_gib(o, need) or 0, old_for(o, need), bool(o.get("slow")),
         types.index(o["name"]) if o["name"] in types else len(types), o["cost_per_hour_cents"] or 0))
 
 
@@ -436,7 +468,7 @@ def current_need():
 def alternative(st):
     """The cheapest other GPU to switch to from a slow place: somewhere else, with at least as much memory."""
     ok = [o for o in RT.offers or [] if o["datacenter"] != st.get("datacenter") and not o.get("slow") and not o.get("failed")
-          and o.get("cheap_ok") and (o["vram_gib"] or 0) >= (st.get("vram_gib") or 0) and fit(o, RT.start_need) is None]
+          and o.get("cheap_ok") and (o["vram_gib"] or 0) >= (st.get("vram_gib") or 0) and fit(o, RT.start_need) in (None, "all")]
     return min(ok, key=lambda o: o["cost_per_hour_cents"] or 0) if ok else None
 
 
@@ -971,6 +1003,37 @@ def unlinked_models(graph, linked):
     return sorted(found - linked)
 
 
+VIDEO = re.compile(r"video|animate|(?<![a-z])wan|ltx|cosmos|mochi|svd", re.I)
+
+
+def memory_need(files, graph):
+    """GPU memory for a workflow, from the sizes of its files. A model is used at the size of its file, and ComfyUI only has to
+    hold together what one step needs: the text encoders, then the main model with its ControlNets. LoRAs are merged into
+    the main model. On top comes room to work in: about 3 GiB for images (ComfyUI itself sets aside 1.2), and 8 for video;
+    large sizes, batches and long clips need more."""
+    size = collections.defaultdict(list)
+    for f in files:
+        if f["bytes"]:
+            size[f["directory"].split("/")[0]].append(f["bytes"] / 2**30)
+    if not size:
+        return {"peak_gib": None, "all_gib": None, "room_gib": None, "modern": False}
+    main = [x for d in ("diffusion_models", "unet", "checkpoints") for x in size[d]]
+    extra = sum(size["controlnet"]) + sum(size["model_patches"])
+    texts = sum(size["text_encoders"]) + sum(size["clip"])
+    rest = [x for d, xs in size.items() if d != "loras" for x in xs]
+
+    def types(g):
+        for n in g.get("nodes") or []:
+            if n.get("mode") not in (2, 4):
+                yield str(n.get("type"))
+        for sg in ((g.get("definitions") or {}).get("subgraphs") or []):
+            yield from types(sg)
+    room = 8 if any(VIDEO.search(x) for x in list(types(graph)) + [f["name"] for f in files]) else 3
+    return {"peak_gib": round(max(max(main, default=0) + extra, texts, max(rest, default=0)) + room, 1),
+            "all_gib": round(sum(rest) + room, 1), "room_gib": room,
+            "modern": bool(size["diffusion_models"] or size["unet"])}       # SD 1.5 and SDXL come as checkpoints
+
+
 def workflow_need(graph):
     """What a workflow has to download, and how big that is."""
     items, bad = validate_models(extract_models(graph))
@@ -987,7 +1050,7 @@ def workflow_need(graph):
     known = [f for f in files if f["bytes"]]
     big = max(known, key=lambda f: f["bytes"], default=None)
     linked = {f["name"] for f in files}
-    return {"files": files, "bytes": sum(f["bytes"] for f in known), "unknown": len(files) - len(known),
+    return {**memory_need(files, graph), "files": files, "bytes": sum(f["bytes"] for f in known), "unknown": len(files) - len(known),
             "largest": {"name": big["name"], "bytes": big["bytes"]} if big else None,
             "unlinked": (unlinked_models(graph, linked) + [str((b["item"] or {}).get("name"))[:200] for b in bad
                                                            if isinstance(b["item"], dict)])[:20], "at": time.time()}
@@ -1201,7 +1264,7 @@ def check_speed(choice, may_move):
         return
     where = " and ".join(f"{k} ({v:.2f} MB/s)" for k, v in crawl.items())
     if choice in AUTO_CHOICES and may_move:
-        o = next((o for o in candidates(choice, strict=True) if not o["slow"] and fit(o, RT.start_need) is None), None)
+        o = next((o for o in candidates(choice, strict=True) if not o["slow"] and fit(o, RT.start_need) in (None, "all")), None)
         if o:
             raise SlowPlace(f"downloads from {where} crawl in {place_name(dc)}")
     set_state(slow_note=f"Downloads from {where} crawl on this machine, so the setup can take very long.")
@@ -2019,6 +2082,9 @@ def status():
              "error": RT.worker_err}
     idle_for = now - (st.get("last_activity") or now) if st["phase"] == "on" else 0
     need = current_need()
+    shown = chosen_offer()
+    if shown:
+        shown = {**shown, "fit": fit(shown, need), "spill_gib": spill_gib(shown, need), "old": old_for(shown, need)}
     runway = (eff - floor_cents()) / rate * 60 if (eff is not None and rate and inst) else None
     return {
         "phase": st["phase"], "detail": st.get("detail", ""), "progress": progress(st), "instance": inst, "worker": w,
@@ -2032,12 +2098,13 @@ def status():
         "alerts": (st.get("alerts") or [])[-30:],
         "others": RT.others,
         "last_session": st.get("last_session"),
-        "offer": chosen_offer(),
+        "offer": shown,
         "gpu_choice": st.get("gpu_choice") or "auto",
-        "offers": [{**o, "fit": fit(o, need)} for o in RT.offers or []],
+        "offers": [{**o, "fit": fit(o, need), "spill_gib": spill_gib(o, need), "old": old_for(o, need)} for o in RT.offers or []],
+        "recommend": recommend(RT.offers or [], need),
         "need": need,
         "offers_error": RT.offers_err,
-        "disks": [{**d, "fit": fit(d, need)} for d in RT.disks],
+        "disks": [{**d, "fit": fit(d, need), "spill_gib": spill_gib(d, need), "old": old_for(d, need)} for d in RT.disks],
         "api_key_present": PROVIDER.key_present(),
         "provider": {"label": PROVIDER.label, "console_url": PROVIDER.console_url, "keeps_disks": PROVIDER.keeps_disks},
         "ssh_public_key": SSH_KEY.with_name(SSH_KEY.name + ".pub").read_text().strip() if SSH_KEY.exists() else None,

@@ -118,6 +118,7 @@ button.icon.spin svg { animation: spin .8s linear infinite; }
           <div id="detail" class="muted">…</div>
           <div id="offer" class="muted"></div>
           <div id="fit" style="color:var(--warn)"></div>
+          <div id="advice"></div>
         </div>
       </div>
       <div id="progress" class="start" hidden></div>
@@ -266,6 +267,7 @@ function render(s) {
   $("offer").textContent = !running && o ? `${o.disk_id ? `Will resume from the disk saved ${dayOf(o.saved_at)}:` : "Will rent"} ${o.brand} ${o.name} in ${o.place}: ${o.vram_gib} GB VRAM, ${o.vcpu} vCPU, ${o.ram_gib} GB RAM, ${o.disk_gb} GB disk, ${money(o.cost_per_hour_cents)}/h` :
     !running ? whyNoOffer(s) : "";
   $("fit").textContent = running ? "" : fitText(o, s.need);
+  $("advice").innerHTML = running ? "" : adviceLines(s).map(([text, choice], n) => `<div>${n ? "" : "<b>Suits your workflow:</b> "}${esc(text)} ${o && keyOf(o) === choice && !o.disk_id ? "✓" : `<button data-use="${esc(choice)}">Use it</button>`}</div>`).join("");
   const wf = p === "off" || p === "on" ? needText(s.need, (o || s.instance)?.cost_per_hour_cents) : "";
   renderGpuSelect(s, running);
   const i = s.instance;
@@ -348,12 +350,23 @@ function diskLabel(d) {
 // What is known about an offer besides its price: how setting up went there, and whether the open workflow suits it.
 function offerNotes(o) {
   return (o.slow ? " · slow setup last time" : o.ready_min ? ` · ready in ${Math.max(1, Math.round(o.ready_min))} min last time` : "")
-    + ({ tight: " · small for this workflow", no: " · disk too small for this workflow" }[o.fit] || "") + failedNote(o.failed);
+    + (o.fit === "tight" ? ` · too small: ≈ ${o.spill_gib} GB spills over` : o.fit === "no" ? " · disk too small for this workflow" : "")
+    + (o.old ? " · old, slow for this workflow" : "") + failedNote(o.failed);
 }
 function fitText(o, need) {
   if (!o || !need) return "";
   if (o.fit === "no") return `The workflow's models (${gb(need.bytes)}) do not fit on this machine's disk.`;
-  return o.fit === "tight" ? `The workflow's largest model (${gb(need.largest.bytes)}) is bigger than this GPU's memory (${o.vram_gib} GB). It may run slowly or fail.` : "";
+  return o.fit === "tight" ? `This workflow needs about ${need.peak_gib} GB of GPU memory and this GPU has ${o.vram_gib} GB. About ${o.spill_gib} GB would spill over into the machine's normal memory, which is much slower.` : "";
+}
+const keyOf = (o) => `${o.name}|${o.datacenter}`;
+// Which GPU suits the open workflow: the cheapest on which no model spills out of the GPU's memory. [text, choice, button] per line.
+function adviceLines(s) {
+  const r = s.recommend, find = (k) => s.offers.find((o) => keyOf(o) === k);
+  const best = r && find(r.choice), all = r && find(r.all_choice), say = (o) => `${o.brand} (${o.vram_gib} GB), ${o.place}, ${money(o.cost_per_hour_cents)}/h`;
+  if (!best) return [];
+  const why = r.spill_gib ? `none under ${money(s.config.max_price)}/h is big enough; here the least spills over, ≈ ${r.spill_gib} GB`
+    : r.holds_all ? "all models fit in its memory together" : "every step fits in its memory";
+  return [[`${say(best)}: ${why}`, r.choice]].concat(all ? [[`${say(all)}: also keeps all models loaded, so nothing is reloaded between runs`, r.all_choice]] : []);
 }
 // The models of the workflow that is open in ComfyUI. The time is a guess: 80 MB/s is usual on a fast machine.
 function needText(need, cents) {
@@ -361,6 +374,7 @@ function needText(need, cents) {
   const parts = [], mins = need.bytes / 80e6 / 60, n = need.files.length;
   if (n) parts.push(`${n} model${n === 1 ? "" : "s"}, ${need.unknown === n ? "size unknown" : gb(need.bytes) + (need.unknown ? ` plus ${need.unknown} of unknown size` : "")}`);
   if (need.bytes) parts.push(`about ${mins < 1 ? "a minute" : `${Math.round(mins)} min`} to download on a fast machine${cents ? ` (≈ ${money(Math.max(1, mins / 60 * cents))})` : ""}`);
+  if (need.peak_gib) parts.push(`needs about ${need.peak_gib} GB of GPU memory${need.unknown || need.unlinked.length ? " or more" : ""}`);
   if (need.unlinked.length) parts.push(`${need.unlinked.length} without a download link: ${need.unlinked.slice(0, 3).join(", ")}${need.unlinked.length > 3 ? ", …" : ""}`);
   return parts.join(" · ");
 }
@@ -382,7 +396,8 @@ function gpuOptions(s, label) {
   const list = (s.disks || []).filter((d) => d.free).map((d) => [`disk:${d.disk_id}`, diskLabel(d)]);
   if (s.offers.some((o) => o.cheap_ok && o.fit !== "no")) list.push(["cheapest", "Auto: cheapest available"]);
   if (s.offers.some((o) => o.auto_ok && o.fit !== "no")) list.push(["auto", `Auto: ${s.config.gpu_match}`]);
-  list.push(...s.offers.map((o) => [`${o.name}|${o.datacenter}`, label(o)]));
+  const star = s.recommend && !s.recommend.spill_gib ? s.recommend.choice : "";
+  list.push(...s.offers.map((o) => [keyOf(o), (keyOf(o) === star ? "★ " : "") + label(o)]));
   if (!list.some(([v]) => v === s.gpu_choice)) list.unshift(["", list.length ? "Choose a GPU" : "No GPU available"]);
   return list;
 }
@@ -403,6 +418,7 @@ $("progress").addEventListener("click", async (e) => {
   const g = S?.progress?.switch;
   if (g && e.target.closest("[data-switch]") && await ask(`Switch to ${g.label} at ${money(g.cents)}/h? This ends the current machine. What it has downloaded so far is lost, and the setup starts again on the new one.`, "Switch", true)) post("/api/switch", { choice: g.choice, max_cents: g.cents });
 });
+$("advice").addEventListener("click", (e) => { const c = e.target.dataset.use; if (c) { document.activeElement?.blur(); post("/api/gpu", { choice: c }); } });
 $("gpuSel").onchange = (e) => post("/api/gpu", { choice: e.target.value });
 async function refresh() {
   try {

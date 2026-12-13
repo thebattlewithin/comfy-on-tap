@@ -172,6 +172,12 @@ def main():
                                                        money(o["cost_per_hour_cents"]), o["free_nodes"],
                                                        "  " + o["place"] + (", slow setup last time" if o.get("slow") else
                                                        ", ready in %.0f min last time" % o["ready_min"] if o.get("ready_min") else "") + note))
+        rec = s.get("recommend")
+        if rec:
+            print("For the workflow open in ComfyUI (about %s GB of GPU memory): %s%s" % (s["need"]["peak_gib"], rec["choice"],
+                  ", but about %s GB spills over into normal memory" % rec["spill_gib"] if rec["spill_gib"] else ""))
+            if rec["all_choice"]:
+                print("To keep all its models loaded at once: %s" % rec["all_choice"])
         if s.get("offers_error"):
             print("Could not load the GPU list: %s" % s["offers_error"])
         elif not offers:

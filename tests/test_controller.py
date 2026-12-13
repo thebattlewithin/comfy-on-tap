@@ -542,7 +542,8 @@ def offer(name, dc, cents, vram=24, disk=800, **kw):
 
 def need(total_gb, largest_gb):
     return {"files": [], "bytes": total_gb * 1e9, "unknown": 0, "unlinked": [], "at": time.time(),
-            "largest": {"name": "big.safetensors", "bytes": largest_gb * 1e9}}
+            "largest": {"name": "big.safetensors", "bytes": largest_gb * 1e9}, "room_gib": 3, "modern": True,
+            "peak_gib": largest_gb / 1.0737 + 3, "all_gib": total_gb / 1.0737 + 3}
 
 
 class Choosing(Base):
@@ -635,9 +636,33 @@ class Choosing(Base):
         ctl.RT.need = need(60, 40)
         self.assertEqual(self.shown(), "large")
         self.assertEqual(self.start(), ["large"])
-        ctl.RT.need = need(200, 150)                                         # none holds it: the cheapest, with a warning
-        self.assertEqual(self.shown(), "small")
-        self.assertEqual({o["fit"] for o in ctl.status()["offers"]}, {"tight"})
+        ctl.RT.need = need(200, 150)                                         # none holds it: the least spill-over, with a warning
+        self.assertEqual(self.shown(), "large")                              # not "dear": over the price cap
+        s = ctl.status()
+        self.assertEqual({o["fit"] for o in s["offers"]}, {"tight"})
+        self.assertEqual((s["recommend"]["choice"], s["recommend"]["spill_gib"] > 40), ("large|ustx-1", True))
+
+    def test_the_recommendation_for_flux_fill_on_a_real_gpu_list(self):
+        """Sizes and offers as they were on 2026-12-13."""
+        self.market = [offer("v16", "usny-1", 25, 16, 410, brand="V100 SXM2"), offer("v32", "ustx-1", 27.84, 32, 400, brand="V100 SXM3"),
+                       offer("4090", "ap-east-tw-2", 39, 24, 450, brand="RTX 4090"), offer("l40s", "ap-east-tw-2", 65, 48, 300, brand="L40S"),
+                       offer("5090uk", "eu-west-uk-1", 65, 32, 400, brand="RTX 5090"), offer("5090us", "na_west_us_1", 89, 32, 750, brand="RTX 5090"),
+                       offer("a100", "ustx-1", 149, 40, 1000, brand="A100 SXM4 40GB")]
+        files = [("text_encoders", "clip_l.safetensors", 246144152), ("text_encoders", "t5xxl_fp16.safetensors", 9787841024),
+                 ("vae", "ae.safetensors", 335304388), ("diffusion_models", "flux1-fill-dev.safetensors", 23804922408)]
+        nodes = [{"type": "UNETLoader", "properties": {"models": [
+            {"directory": d, "name": n, "url": "https://huggingface.co/x/" + n} for d, n, _ in files]}}]
+        ctl.RT.sizes = {"https://huggingface.co/x/" + n: b for _, n, b in files}
+        ctl.remember_place("ap-east-tw-2", slow=True)
+        ctl.RT.need = ctl.workflow_need({"nodes": nodes})
+        self.assertEqual((ctl.RT.need["peak_gib"], ctl.RT.need["all_gib"]), (25.2, 34.8))
+        self.assertEqual(self.shown(), "5090uk")                             # Auto agrees with the recommendation
+        s = ctl.status()
+        self.assertEqual(s["recommend"], {"choice": "5090uk|eu-west-uk-1", "spill_gib": 0, "holds_all": False, "all_choice": "a100|ustx-1"})
+        seen = {o["name"]: (o["fit"], o["spill_gib"], o["old"]) for o in s["offers"]}
+        self.assertEqual(seen["4090"], ("tight", 1.9, False))
+        self.assertEqual(seen["v32"], (None, 0, True))
+        self.assertEqual(seen["l40s"], ("all", 0, False))
 
     def test_a_disk_that_is_too_small_is_not_rented_by_auto(self):
         self.market[0]["disk_gb"] = 100
@@ -744,10 +769,25 @@ class WorkflowModels(Base):
             ctl.workflow_need(self.GRAPH)
             self.assertEqual(len(asked), 3)                                  # the known size is not asked again
 
+    def need_of(self, types=(), **dirs):
+        files = [{"directory": d.replace("__", "/"), "name": "m.sft", "bytes": g * 2**30} for d, gs in dirs.items() for g in gs]
+        return ctl.memory_need(files, {"nodes": [{"type": x} for x in types]})
+
+    def test_memory(self):
+        m = self.need_of(diffusion_models=[20, 20], text_encoders=[5, 9], vae=[1], loras=[2], types=["KSampler"])
+        self.assertEqual((m["peak_gib"], m["all_gib"], m["modern"]), (23, 58, True))          # two models take turns
+        self.assertEqual(self.need_of(diffusion_models=[4], text_encoders=[5, 9])["peak_gib"], 17)       # the texts are the hardest step
+        self.assertEqual(self.need_of(checkpoints=[6], controlnet=[2, 3])["peak_gib"], 14)               # used together
+        self.assertFalse(self.need_of(checkpoints=[6])["modern"])
+        self.assertEqual(self.need_of(diffusion_models=[10], types=["WanImageToVideo"])["peak_gib"], 18)
+        self.assertEqual(self.need_of(diffusion_models=[10], types=["SwanNode"])["peak_gib"], 13)
+        self.assertIsNone(self.need_of()["peak_gib"])
+
     def test_a_workflow_without_models(self):
         n = ctl.workflow_need({"nodes": []})
         self.assertEqual((n["files"], n["bytes"], n["largest"]), ([], 0, None))
         self.assertIsNone(ctl.fit(offer("x", "y", 1), n))
+        self.assertIsNone(ctl.recommend([offer("x", "y", 1, cheap_ok=True)], n))
 
 
 class SpeedCheck(Base):

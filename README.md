@@ -128,9 +128,13 @@ installed. The menu, the control panel and `comfy-tap status` show which step it
 The menu looks at the workflow you have open and shows how big its models are, about how long they take to download, and which models have
 no download link. By default they are downloaded while the GPU is being set up; untick the box if you do not want that.
 
-- A GPU is marked **small for this workflow** if the largest model is bigger than its memory. ComfyUI may still run it, but slowly. It is marked
-  **disk too small** if the models do not fit on its disk. Both are estimates from file sizes.
-- The **Auto** choices prefer a GPU that the workflow fits on and a place where setting up was not slow, and only then the lowest price,
+- **It recommends a GPU** (★): the cheapest on which every step of the workflow fits in the GPU's own memory. Otherwise part of a model spills over
+  into the machine's normal memory, which works but is much slower. If a bigger one can hold all models at once, that is shown too.
+- A GPU that is **too small** shows about how much would spill over. One marked **disk too small** has no room for the models. GPUs like the
+  V100 are marked **old** for newer kinds of models, which they run slowly.
+- All this is estimated from the file sizes, plus 3 GB of working room for images and 8 GB for video. Very large images, batches and long clips need
+  more. Models without a download link are not counted.
+- The **Auto** choices follow the same idea: least spill-over first, then a place where setting up was not slow, then the lowest price,
   always within `MAX_PRICE_PER_HOUR`. The menu and the question before renting show which one it will be.
 
 **Slow places.** Some machines download very slowly, whatever their GPU, and then setting up can take an hour. So a new machine's

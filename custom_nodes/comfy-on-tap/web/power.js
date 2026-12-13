@@ -115,12 +115,23 @@ function diskLabel(d) {
 // What is known about an offer besides its price: how setting up went there, and whether the open workflow suits it.
 function offerNotes(o) {
   return (o.slow ? " · slow setup last time" : o.ready_min ? ` · ready in ${Math.max(1, Math.round(o.ready_min))} min last time` : "")
-    + ({ tight: " · small for this workflow", no: " · disk too small for this workflow" }[o.fit] || "") + failedNote(o.failed);
+    + (o.fit === "tight" ? ` · too small: ≈ ${o.spill_gib} GB spills over` : o.fit === "no" ? " · disk too small for this workflow" : "")
+    + (o.old ? " · old, slow for this workflow" : "") + failedNote(o.failed);
 }
 function fitText(o, need) {
   if (!o || !need) return "";
   if (o.fit === "no") return `The workflow's models (${gb(need.bytes)}) do not fit on this machine's disk.`;
-  return o.fit === "tight" ? `The workflow's largest model (${gb(need.largest.bytes)}) is bigger than this GPU's memory (${o.vram_gib} GB). It may run slowly or fail.` : "";
+  return o.fit === "tight" ? `This workflow needs about ${need.peak_gib} GB of GPU memory and this GPU has ${o.vram_gib} GB. About ${o.spill_gib} GB would spill over into the machine's normal memory, which is much slower.` : "";
+}
+const keyOf = (o) => `${o.name}|${o.datacenter}`;
+// Which GPU suits the open workflow: the cheapest on which no model spills out of the GPU's memory. [text, choice, button] per line.
+function adviceLines(s) {
+  const r = s.recommend, find = (k) => s.offers.find((o) => keyOf(o) === k);
+  const best = r && find(r.choice), all = r && find(r.all_choice), say = (o) => `${o.brand} (${o.vram_gib} GB), ${o.place}, ${money(o.cost_per_hour_cents)}/h`;
+  if (!best) return [];
+  const why = r.spill_gib ? `none under ${money(s.config.max_price)}/h is big enough; here the least spills over, ≈ ${r.spill_gib} GB`
+    : r.holds_all ? "all models fit in its memory together" : "every step fits in its memory";
+  return [[`${say(best)}: ${why}`, r.choice]].concat(all ? [[`${say(all)}: also keeps all models loaded, so nothing is reloaded between runs`, r.all_choice]] : []);
 }
 // The models of the workflow that is open in ComfyUI. The time is a guess: 80 MB/s is usual on a fast machine.
 function needText(need, cents) {
@@ -128,6 +139,7 @@ function needText(need, cents) {
   const parts = [], mins = need.bytes / 80e6 / 60, n = need.files.length;
   if (n) parts.push(`${n} model${n === 1 ? "" : "s"}, ${need.unknown === n ? "size unknown" : gb(need.bytes) + (need.unknown ? ` plus ${need.unknown} of unknown size` : "")}`);
   if (need.bytes) parts.push(`about ${mins < 1 ? "a minute" : `${Math.round(mins)} min`} to download on a fast machine${cents ? ` (≈ ${money(Math.max(1, mins / 60 * cents))})` : ""}`);
+  if (need.peak_gib) parts.push(`needs about ${need.peak_gib} GB of GPU memory${need.unknown || need.unlinked.length ? " or more" : ""}`);
   if (need.unlinked.length) parts.push(`${need.unlinked.length} without a download link: ${need.unlinked.slice(0, 3).join(", ")}${need.unlinked.length > 3 ? ", …" : ""}`);
   return parts.join(" · ");
 }
@@ -149,7 +161,8 @@ function gpuOptions(s, label) {
   const list = (s.disks || []).filter((d) => d.free).map((d) => [`disk:${d.disk_id}`, diskLabel(d)]);
   if (s.offers.some((o) => o.cheap_ok && o.fit !== "no")) list.push(["cheapest", "Auto: cheapest available"]);
   if (s.offers.some((o) => o.auto_ok && o.fit !== "no")) list.push(["auto", `Auto: ${s.config.gpu_match}`]);
-  list.push(...s.offers.map((o) => [`${o.name}|${o.datacenter}`, label(o)]));
+  const star = s.recommend && !s.recommend.spill_gib ? s.recommend.choice : "";
+  list.push(...s.offers.map((o) => [keyOf(o), (keyOf(o) === star ? "★ " : "") + label(o)]));
   if (!list.some(([v]) => v === s.gpu_choice)) list.unshift(["", list.length ? "Choose a GPU" : "No GPU available"]);
   return list;
 }
@@ -178,9 +191,9 @@ function render() {
   for (const d of dls) rows.push(["Download", `${d.done_files}/${d.items.length} files · ${gb(d.bytes_done)} of ${gb(d.bytes_total)}`]);
   const wf = measuring ? "checking the models…" : needText(S.need, p === "off" ? S.offer?.cost_per_hour_cents : S.instance?.cost_per_hour_cents);
   if (wf && (p === "off" || p === "on")) rows.push(["This workflow", esc(wf)]);
-  if (p === "on" && S.need?.largest && w?.vram_total && S.need.largest.bytes > 0.95 * w.vram_total) {
-    rows.push(["", `<span class="ontap-note">Its largest model (${gb(S.need.largest.bytes)}) is bigger than this GPU's memory. It may run slowly or fail.</span>`]);
-  }
+  const over = p === "on" && S.need?.peak_gib && w?.vram_total ? S.need.peak_gib - w.vram_total / 2 ** 30 : 0;
+  if (over > 0.1) rows.push(["", `<span class="ontap-note">About ${over.toFixed(1)} GB more than this GPU has: that part spills over into the machine's normal memory, which is much slower.</span>`]);
+  if (p === "off" && !measuring) adviceLines(S).forEach(([text, choice], n) => rows.push([n ? "" : "Suits it", `${esc(text)} ${S.offer && keyOf(S.offer) === choice && !S.offer.disk_id ? "✓" : `<button data-use="${esc(choice)}" class="ontap-link">Use it</button>`}`]));
   const lowBlock = b.effective_cents != null && b.effective_cents < b.floor_cents;
   let gpuSel = "";
   if (p === "off") {
@@ -206,6 +219,7 @@ function render() {
       <a href="${esc(panelUrl)}" target="_blank" rel="noopener">Control panel ↗</a>
     </div>`;
   pop.querySelectorAll("button[data-a]").forEach((el) => (el.onclick = () => act(el.dataset.a)));
+  pop.querySelectorAll("[data-use]").forEach((el) => (el.onclick = () => call("gpu", { choice: el.dataset.use })));
   const sw = pop.querySelector("[data-switch]");
   if (sw) sw.onclick = () => switchGpu(S.progress.switch);
   const cb = pop.querySelector(".ontap-with input");
