@@ -118,7 +118,7 @@ installed. The menu, the control panel and `comfy-tap status` show which step it
 | Start ComfyUI and connect | Usually under a minute |
 
 - You can close the page meanwhile. Your server does the work.
-- Wait until it is on before you press Run. Until then, Run uses your server's own processor, which is very slow.
+- Wait until the power button marked **GPU** in ComfyUI turns green before you press Run. Until then, Run uses your server's own processor, which is very slow.
 - The GPU is billed from the moment it is rented, so also during the setup.
 - The machine reports every 10 seconds while it installs. If it goes quiet for more than a minute, the page says so. Only then might it
   really be stuck.

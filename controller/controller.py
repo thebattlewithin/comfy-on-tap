@@ -1366,7 +1366,8 @@ def progress(st):
                    "Usually 3 to 5 minutes in all; on a slow machine up to half an hour.")
                   + (" Choosing models to download first adds to that." if st.get("start_models") else ""),
         "tips": ["You can close this page or keep building your workflow: your server does the work.",
-                 "Wait for \"On\" before you press Run. Until then, Run uses your server's own processor, which is very slow."]
+                 "The power button marked GPU in ComfyUI is amber while the GPU starts and turns green when it is ready. Wait for green before "
+                 "you press Run: until then, Run uses your server's own processor, which is very slow."]
                 + (["The GPU is billed from the moment it is rented, so also during the setup. Turn off stops it at any time."]
                    if st.get("instance_id") else []),
     }
