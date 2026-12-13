@@ -132,7 +132,7 @@ no download link. By default they are downloaded while the GPU is being set up; 
   into the machine's normal memory, which works but is much slower. If a bigger one can hold all models at once, that is shown too.
 - A GPU that is **too small** shows about how much would spill over. One marked **disk too small** has no room for the models. GPUs like the
   V100 are marked **old** for newer kinds of models, which they run slowly.
-- All this is estimated from the file sizes, plus 3 GB of working room for images and 8 GB for video. Very large images, batches and long clips need
+- All this is estimated from the file sizes, plus 2 GB of working room for images and 8 GB for video. Very large images, batches and long clips need
   more. Models without a download link are not counted.
 - The **Auto** choices follow the same idea: least spill-over first, then a place where setting up was not slow, then the lowest price,
   always within `MAX_PRICE_PER_HOUR`. The menu and the question before renting show which one it will be.
@@ -153,7 +153,7 @@ new machine downloads what it needs again, unless you resume:
 
 **Resume from a saved disk.** CloudRift usually keeps a machine's disk for a while after you turn it off, at no charge, and a new
 machine can start from it. ComfyUI and the models are then already there. Such disks are at the top of the GPU list as
-"Resume: ...". Treat it as a bonus. Not every session leaves a disk: of four sessions on one machine, only the first one's was kept.
+"Resume: ...". Treat it as a bonus: a session that was on for less than about 10 minutes usually leaves no disk.
 One that is listed is kept for about 10 minutes, and after that until CloudRift needs the space. It also only works while that same
 machine is free. If the disk is gone or the machine is taken, nothing is rented and you can start
 normally.

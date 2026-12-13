@@ -108,9 +108,9 @@ function renderStartBox() {
 }
 
 // A disk that an earlier worker left on its machine: starting from it skips what is already installed and downloaded.
-const dayOf = (ts) => new Date(ts * 1000).toLocaleDateString([], { month: "short", day: "numeric" });
+const timeOf = (ts) => new Date(ts * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 function diskLabel(d) {
-  return `Resume: ${d.brand}${d.vram_gib ? ` · ${d.vram_gib} GB · ${money(d.cost_per_hour_cents)}/h` : ""} · saved ${dayOf(d.saved_at)}`;
+  return `Resume: ${d.brand}${d.vram_gib ? ` · ${d.vram_gib} GB · ${money(d.cost_per_hour_cents)}/h` : ""}${d.place ? ` · ${d.place}` : ""} · saved ${timeOf(d.saved_at)}${d.unfinished ? " · setup was not finished" : ""}${offerNotes({ ...d, ready_min: null })}`;
 }
 // What is known about an offer besides its price: how setting up went there, and whether the open workflow suits it.
 function offerNotes(o) {

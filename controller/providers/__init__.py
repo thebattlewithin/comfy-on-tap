@@ -123,7 +123,7 @@ class Base:
 
     def saved_disks(self, name) -> typing.List[dict]:
         """Disks left behind by ended machines called `name` that rent() can start from now:
-        dicts with disk_id, node_id, type (an offer's `name`) and saved_at (seconds since 1970)."""
+        dicts with disk_id, node_id, type (an offer's `name`), saved_at and, if known, created_at (seconds since 1970)."""
         return []
 
 

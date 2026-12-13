@@ -219,8 +219,11 @@ class Provider(Base):
         out = []
         for v in self.api("/volumes/list", {"selector": "All"}).get("volumes") or []:
             q = (v.get("backend") or {}).get("Qemu") or {}
-            if (v.get("name") == name and v.get("status") == "Available" and not v.get("attached_executor_id")
+            # It adds the start of the id to the name when there is a disk with that name already.
+            if (v.get("name") in (name, f"{name}-{str(v.get('id'))[:8]}") and v.get("status") == "Available" and not v.get("attached_executor_id")
                     and q.get("node_id") and q.get("instance_type_name") and q.get("variant_name")):
                 out.append({"disk_id": v["id"], "node_id": q["node_id"], "type": f"{q['instance_type_name']}.{q['variant_name']}",
-                            "saved_at": parse_time(q.get("protected_until")) or parse_time(v.get("updated_at")) or 0})
+                            "created_at": parse_time(v.get("created_at")),
+                            # protected for 10 minutes from the end of the session
+                            "saved_at": (parse_time(q.get("protected_until")) or 600) - 600 or parse_time(v.get("updated_at")) or 0})
         return out

@@ -163,7 +163,7 @@ def main():
         for d in [d for d in s.get("disks") or [] if d["free"]]:
             key = "disk:" + d["disk_id"]
             print("%s %-44s %-14s %s/h  %s" % (mark(key), key, d["brand"], money(d.get("cost_per_hour_cents")),
-                                             "resume from saved disk"))
+                                             "resume from saved disk" + (", setup was not finished" if d.get("unfinished") else "")))
         for o in offers:
             key = "%s|%s" % (o["name"], o["datacenter"])
             f = o.get("failed")

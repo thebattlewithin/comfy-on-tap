@@ -355,6 +355,27 @@ class SavedDisks(Base):
         self.assertEqual(ctl.RT.disks[0]["cost_per_hour_cents"], 195)
         self.assertEqual([k for k in ctl.RT.disks[0] if k.startswith("_")], [])
 
+    def test_disks_that_cloudrift_renamed_are_found(self):
+        a = self.cloud.add_disk(1)
+        b = self.cloud.add_disk(3, name="comfy-on-tap-worker-33333333")     # as on 2026-12-13, with the start of its id
+        self.cloud.add_disk(4, name="comfy-on-tap-worker-33333333")         # not its own id
+        self.cloud.add_disk(5, name="comfy-on-tap-worker-test")
+        ctl.offers(refresh=True)
+        self.assertEqual([d["disk_id"] for d in ctl.RT.disks], [b, a])
+        self.assertAlmostEqual(ctl.RT.disks[1]["saved_at"], 1764583200.0 + 365 * 86400, delta=1)        # when it ended: 10:00, protected until 10:10
+
+    def test_a_disk_of_an_unfinished_setup_says_so(self):
+        disk = self.cloud.add_disk(1, created_at="2026-12-01T09:20:00Z")
+        other = self.cloud.add_disk(2, created_at="2026-12-02T09:20:00Z")
+        at = ctl.parse_time("2026-12-01T09:20:04Z") if hasattr(ctl, "parse_time") else 1764580804.0 + 365 * 86400
+        def ended(**kw):
+            ctl.set_state(**{**dict(phase="stopping", instance_id="w", node_id="node1", rented_at=at, setup_done=False), **kw})
+            ctl.finish_stop(None)
+            ctl.offers(refresh=True)
+            return {d["disk_id"]: d["unfinished"] for d in ctl.RT.disks}
+        self.assertEqual(ended(), {disk: True, other: False})
+        self.assertEqual(ended(boot_disk=disk, rented_at=at + 9000, setup_done=True), {disk: False, other: False})      # resumed and done
+
     def test_a_disk_list_error_does_not_hide_the_gpus(self):
         self.cloud.volumes = ["not what we expect"]
         self.assertEqual(len(ctl.offers(refresh=True)), 1)
@@ -655,12 +676,12 @@ class Choosing(Base):
         ctl.RT.sizes = {"https://huggingface.co/x/" + n: b for _, n, b in files}
         ctl.remember_place("ap-east-tw-2", slow=True)
         ctl.RT.need = ctl.workflow_need({"nodes": nodes})
-        self.assertEqual((ctl.RT.need["peak_gib"], ctl.RT.need["all_gib"]), (25.2, 34.8))
+        self.assertEqual((ctl.RT.need["peak_gib"], ctl.RT.need["all_gib"]), (24.2, 33.8))
         self.assertEqual(self.shown(), "5090uk")                             # Auto agrees with the recommendation
         s = ctl.status()
         self.assertEqual(s["recommend"], {"choice": "5090uk|eu-west-uk-1", "spill_gib": 0, "holds_all": False, "all_choice": "a100|ustx-1"})
         seen = {o["name"]: (o["fit"], o["spill_gib"], o["old"]) for o in s["offers"]}
-        self.assertEqual(seen["4090"], ("tight", 1.9, False))
+        self.assertEqual(seen["4090"], ("tight", 0.9, False))
         self.assertEqual(seen["v32"], (None, 0, True))
         self.assertEqual(seen["l40s"], ("all", 0, False))
 
@@ -775,12 +796,12 @@ class WorkflowModels(Base):
 
     def test_memory(self):
         m = self.need_of(diffusion_models=[20, 20], text_encoders=[5, 9], vae=[1], loras=[2], types=["KSampler"])
-        self.assertEqual((m["peak_gib"], m["all_gib"], m["modern"]), (23, 58, True))          # two models take turns
-        self.assertEqual(self.need_of(diffusion_models=[4], text_encoders=[5, 9])["peak_gib"], 17)       # the texts are the hardest step
-        self.assertEqual(self.need_of(checkpoints=[6], controlnet=[2, 3])["peak_gib"], 14)               # used together
+        self.assertEqual((m["peak_gib"], m["all_gib"], m["modern"]), (22, 57, True))          # two models take turns
+        self.assertEqual(self.need_of(diffusion_models=[4], text_encoders=[5, 9])["peak_gib"], 16)       # the texts are the hardest step
+        self.assertEqual(self.need_of(checkpoints=[6], controlnet=[2, 3])["peak_gib"], 13)               # used together
         self.assertFalse(self.need_of(checkpoints=[6])["modern"])
         self.assertEqual(self.need_of(diffusion_models=[10], types=["WanImageToVideo"])["peak_gib"], 18)
-        self.assertEqual(self.need_of(diffusion_models=[10], types=["SwanNode"])["peak_gib"], 13)
+        self.assertEqual(self.need_of(diffusion_models=[10], types=["SwanNode"])["peak_gib"], 12)
         self.assertIsNone(self.need_of()["peak_gib"])
 
     def test_a_workflow_without_models(self):

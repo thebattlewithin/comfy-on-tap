@@ -535,6 +535,14 @@ WORKER_NAME = "comfy-on-tap-worker"
 GPU_CHOICE = re.compile(r"^(disk:[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,79}|[A-Za-z0-9_.\-]+(\|[A-Za-z0-9_.\-]+)?)\Z")
 
 
+def disk_unfinished(disk_id, node_id, created_at):
+    """Was the last session with this disk ended before its setup was done? Then resuming has to install the rest."""
+    for x in reversed(st_get("sessions") or []):
+        if x["disk"] == disk_id or (not x["disk"] and x["node"] == node_id and created_at and abs(created_at - x["rented_at"]) < 180):
+            return not x["done"]
+    return False
+
+
 def saved_disks(offs):
     """Saved disks of our workers, newest first: the offer (from all_offers) of the machine type a disk is bound to,
     plus disk_id, node_id, saved_at and free. `free` means that a machine of that type is free, not necessarily the one
@@ -546,7 +554,8 @@ def saved_disks(offs):
         name, dc = d["type"], (marks.get(d["node_id"]) or {}).get("dc")
         o = next((o for o in offs if o["name"] == name and dc in (None, o["datacenter"])), None)
         out.append({**(o or {"name": name, "datacenter": dc, "brand": name, "vram_gib": None, "cost_per_hour_cents": None}),
-                    "disk_id": d["disk_id"], "node_id": d["node_id"], "free": bool(o), "saved_at": d["saved_at"]})
+                    "disk_id": d["disk_id"], "node_id": d["node_id"], "free": bool(o), "saved_at": d["saved_at"],
+                    "unfinished": disk_unfinished(d["disk_id"], d["node_id"], d.get("created_at"))})
     out.sort(key=lambda d: -d["saved_at"])
     return out
 
@@ -1009,8 +1018,8 @@ VIDEO = re.compile(r"video|animate|(?<![a-z])wan|ltx|cosmos|mochi|svd", re.I)
 def memory_need(files, graph):
     """GPU memory for a workflow, from the sizes of its files. A model is used at the size of its file, and ComfyUI only has to
     hold together what one step needs: the text encoders, then the main model with its ControlNets. LoRAs are merged into
-    the main model. On top comes room to work in: about 3 GiB for images (ComfyUI itself sets aside 1.2), and 8 for video;
-    large sizes, batches and long clips need more."""
+    the main model. On top comes room to work in: 2 GiB for images (FLUX Fill at 1024x1024 used 1.1 on an A100, 2026-12-13),
+    and 8 for video, which is a guess; large sizes, batches and long clips need more."""
     size = collections.defaultdict(list)
     for f in files:
         if f["bytes"]:
@@ -1028,7 +1037,7 @@ def memory_need(files, graph):
                 yield str(n.get("type"))
         for sg in ((g.get("definitions") or {}).get("subgraphs") or []):
             yield from types(sg)
-    room = 8 if any(VIDEO.search(x) for x in list(types(graph)) + [f["name"] for f in files]) else 3
+    room = 8 if any(VIDEO.search(x) for x in list(types(graph)) + [f["name"] for f in files]) else 2
     return {"peak_gib": round(max(max(main, default=0) + extra, texts, max(rest, default=0)) + room, 1),
             "all_gib": round(sum(rest) + room, 1), "room_gib": room,
             "modern": bool(size["diffusion_models"] or size["unet"])}       # SD 1.5 and SDXL come as checkpoints
@@ -1854,6 +1863,9 @@ def finish_stop(inst):
     if secs:
         hrs, cost = secs / 3600, secs / 3600 * float(st.get("cost_per_hour_cents") or 0)
     reason = st.get("stop_reason") or "stopped"
+    if st.get("rented_at"):                  # to tell later what is on the disk that it may leave behind
+        set_state(sessions=((st_get("sessions") or []) + [{"disk": st.get("boot_disk"), "node": st.get("node_id"),
+                                                           "rented_at": st["rented_at"], "done": bool(st.get("setup_done"))}])[-30:])
     if reason == "setup failed":
         drop_disk(st.get("boot_disk"))
     clear_instance(phase="off", detail=f"Off ({reason})", last_session={

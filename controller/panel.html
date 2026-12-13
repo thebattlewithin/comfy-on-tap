@@ -264,7 +264,7 @@ function render(s) {
   btn.className = "big" + (running && p !== "error" ? " off" : "");
   const o = s.offer;
   btn.disabled = p === "stopping" || !s.api_key_present || (p === "off" && !o);
-  $("offer").textContent = !running && o ? `${o.disk_id ? `Will resume from the disk saved ${dayOf(o.saved_at)}:` : "Will rent"} ${o.brand} ${o.name} in ${o.place}: ${o.vram_gib} GB VRAM, ${o.vcpu} vCPU, ${o.ram_gib} GB RAM, ${o.disk_gb} GB disk, ${money(o.cost_per_hour_cents)}/h` :
+  $("offer").textContent = !running && o ? `${o.disk_id ? `Will resume from the disk saved ${timeOf(o.saved_at)}:` : "Will rent"} ${o.brand} ${o.name} in ${o.place}: ${o.vram_gib} GB VRAM, ${o.vcpu} vCPU, ${o.ram_gib} GB RAM, ${o.disk_gb} GB disk, ${money(o.cost_per_hour_cents)}/h` :
     !running ? whyNoOffer(s) : "";
   $("fit").textContent = running ? "" : fitText(o, s.need);
   $("advice").innerHTML = running ? "" : adviceLines(s).map(([text, choice], n) => `<div>${n ? "" : "<b>Suits your workflow:</b> "}${esc(text)} ${o && keyOf(o) === choice && !o.disk_id ? "✓" : `<button data-use="${esc(choice)}">Use it</button>`}</div>`).join("");
@@ -343,9 +343,9 @@ function offerLabel(o) {
   return `${o.brand} · ${o.vram_gib} GB · ${money(o.cost_per_hour_cents)}/h · ${o.place} · ${o.name}${offerNotes(o)}`;
 }
 // A disk that an earlier worker left on its machine: starting from it skips what is already installed and downloaded.
-const dayOf = (ts) => new Date(ts * 1000).toLocaleDateString([], { month: "short", day: "numeric" });
+const timeOf = (ts) => new Date(ts * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 function diskLabel(d) {
-  return `Resume: ${d.brand}${d.vram_gib ? ` · ${d.vram_gib} GB · ${money(d.cost_per_hour_cents)}/h` : ""} · saved ${dayOf(d.saved_at)}`;
+  return `Resume: ${d.brand}${d.vram_gib ? ` · ${d.vram_gib} GB · ${money(d.cost_per_hour_cents)}/h` : ""}${d.place ? ` · ${d.place}` : ""} · saved ${timeOf(d.saved_at)}${d.unfinished ? " · setup was not finished" : ""}${offerNotes({ ...d, ready_min: null })}`;
 }
 // What is known about an offer besides its price: how setting up went there, and whether the open workflow suits it.
 function offerNotes(o) {
