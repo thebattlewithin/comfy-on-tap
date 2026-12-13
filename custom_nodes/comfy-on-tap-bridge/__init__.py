@@ -281,7 +281,7 @@ class Bridge:
             k = (typ, sub, fname)
             if self.uploaded.get(k) == (st.st_size, st.st_mtime):
                 continue
-            form = aiohttp.FormData()
+            form = aiohttp.FormData(quote_fields=False)      # or "my image.png" arrives as "my%20image.png" and is not found
             ctype = mimetypes.guess_type(fname)[0] or "application/octet-stream"
             with open(path, "rb") as f:
                 form.add_field("image", f.read(), filename=fname, content_type=ctype)
@@ -292,6 +292,9 @@ class Bridge:
                                          timeout=aiohttp.ClientTimeout(total=1800)) as r:
                 if r.status != 200:
                     raise RuntimeError(f"upload of {ref} failed: HTTP {r.status} {await r.text()}")
+                saved = (await r.json()).get("name")
+                if saved != fname:
+                    raise RuntimeError(f"upload of {ref} failed: the worker saved it as {saved!r}")
             self.uploaded[k] = (st.st_size, st.st_mtime)
             log.info("[cloudrift] uploaded %s (%d KB)", ref, st.st_size // 1024)
 
