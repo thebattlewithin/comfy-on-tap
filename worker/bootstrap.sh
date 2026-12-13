@@ -41,6 +41,17 @@ say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 warn() { printf '\033[33mWARNING: %s\033[0m\n' "$*"; }
 die()  { printf '\033[31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
 
+# Most of `all` is silent downloading. This tells the controller every 10 s how much has reached the disk since the
+# start, so that it can show that the machine is still working. Its sleep must not hold on to our output: the
+# controller waits for that to close.
+heartbeat() {
+  used() { df -Pk "$HOME" | awk 'NR == 2 { print $3 }'; }
+  local start; start="$(used)"
+  while sleep 10 >/dev/null 2>&1 && kill -0 $$ 2>/dev/null; do
+    echo "@@ disk $(( ($(used) - start) * 1024 ))"
+  done
+}
+
 mkdir -p "$W/logs"
 [ -f "$W/secrets.env" ] && { set -a; . "$W/secrets.env"; set +a; }
 
@@ -210,7 +221,9 @@ EOF
 }
 
 case "$STEP" in
-  all)     base
+  all)     heartbeat & hb=$!
+           trap 'kill "$hb" 2>/dev/null || true' EXIT
+           base
            # Clone first: models() creates folders under ComfyUI/models, and git cannot clone into them.
            [ -d "$COMFY/.git" ] || git clone -q https://github.com/Comfy-Org/ComfyUI.git "$COMFY"
            models > "$W/logs/models-setup.log" 2>&1 & mpid=$!

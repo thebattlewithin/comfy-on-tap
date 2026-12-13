@@ -20,6 +20,10 @@ FALLBACK_CLOUDINIT = "https://storage.googleapis.com/cloudrift-vm-disks/cloudini
 STATES = {"Initializing": "starting", "Active": "running", "Deactivating": "stopping", "Inactive": "ended", "Failed": "failed"}
 
 
+# CloudRift's datacenter names start with where they are, as far as that could be worked out (2026-12-13).
+PLACES = (("ap-east-tw", "Taiwan"), ("na_west_us", "US West"), ("usny", "New York, US"), ("ustx", "Texas, US"), ("eu-west-uk", "UK"))
+
+
 def parse_time(text):
     try:
         return datetime.datetime.fromisoformat(re.sub(r"(\.\d{1,6})\d*", r"\1", text).replace("Z", "+00:00")).timestamp()
@@ -73,6 +77,9 @@ class Provider(Base):
             raise ProviderError(f"/account/info: no balance in the answer: {str(a)[:200]}")
 
     # ------------------------------------------------------------------------- what can be rented
+    def place(self, datacenter):
+        return next((name for start, name in PLACES if (datacenter or "").startswith(start)), datacenter)
+
     def offers(self, gpu_count):
         """One per variant and datacenter. Volta and older (V100) only work with the image with the proprietary
         NVIDIA driver; everything newer with the open one."""

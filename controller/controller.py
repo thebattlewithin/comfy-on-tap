@@ -19,6 +19,7 @@ The company that rents out the GPU is behind providers/ (see providers/__init__.
 Standard library only. Money is kept in cents.
 """
 import collections
+import concurrent.futures
 import datetime
 import hashlib
 import hmac
@@ -100,6 +101,8 @@ C = {
     "poll": max(30.0, _num("BALANCE_POLL_SECONDS", 60)),
     "idle_minutes": _num("IDLE_MINUTES", 30),
     "failure_grace": _num("FAILURE_GRACE_MINUTES", 10),
+    "min_speed": _num("MIN_DOWNLOAD_MBS", 1.0),
+    "slow_days": _num("SLOW_PLACE_DAYS", 14),
     "ssh_timeout": _num("SSH_TIMEOUT_MINUTES", 10),
     "rent_retries": int(_num("RENT_RETRIES", 1)),
     "worker_ssh_keys": _list("WORKER_SSH_KEYS", ""),
@@ -167,7 +170,8 @@ DEFAULT_STATE = {"gpu_choice": "cheapest", "phase": "off", "detail": "", "alerts
                  "idle_action": "terminate", "local_port": TUNNEL_PORT}
 INSTANCE_KEYS = ("instance_id", "instance_type", "cost_per_hour_cents", "rented_at", "host", "ssh_port",
                  "user", "setup_done", "ready_at", "failure_at", "datacenter", "terminate_requested_at",
-                 "stop_reason", "last_activity", "hold_until", "node_id", "pending_at_start", "gpu_brand", "boot_disk")
+                 "stop_reason", "last_activity", "hold_until", "node_id", "pending_at_start", "gpu_brand", "boot_disk",
+                 "vram_gib", "speed_checked", "slow_note")
 
 
 def _write_state():
@@ -270,6 +274,14 @@ class RT:
     master_started = 0.0
     templates = None
     templates_at = 0.0
+    setup_bytes = None                # what the worker's setup has put on its disk so far, as it last reported
+    setup_seen = 0.0                  # when it last reported that
+    setup_hist = collections.deque(maxlen=60)      # (when, bytes) of those reports: ten minutes
+    need = None                       # the models of the workflow that was last open in a GPU menu (workflow_need)
+    sizes = {}                        # model URL -> bytes
+    start_need = None                 # `need` when the current start began
+    start_args = ([], [])             # what to download during the current start, for a switch to another GPU
+    switching = None                  # a token while a switch waits for the old machine to end
 
 
 class Cancelled(Exception):
@@ -287,6 +299,10 @@ class NoWorker(Exception):
 class KeyRefused(Exception):
     """SSH answered but never accepted the key. Not a node fault, and renting again with the same request would
     fail the same way."""
+
+
+class SlowPlace(Exception):
+    """Downloads crawl on the rented machine, and a better place is free."""
 
 
 class NodeFault(Exception):
@@ -369,9 +385,69 @@ def record_good_session(variant, dc):
     RT.offers_at = 0          # show the change in the dropdown soon
 
 
+# How fast setting up went at each datacenter. Distance says little about that: on 2026-12-13 a machine in Taiwan got
+# 13-130 kB/s from PyPI and 3-7 MB/s from everywhere else, and was still installing after 39 minutes.
+def place_memory(dc):
+    m = (st_get("places") or {}).get(dc)
+    if not m or time.time() - m["ts"] > C["slow_days"] * 86400:
+        return {"slow": False, "ready_min": None}
+    return {"slow": bool(m.get("slow")), "ready_min": m.get("ready_min")}
+
+
+def remember_place(dc, **kw):
+    if not dc:
+        return
+    with _state_lock:
+        STATE.setdefault("places", {}).setdefault(dc, {}).update(kw, ts=time.time())
+        _write_state()
+    RT.offers_at = 0
+
+
+def place_name(dc):
+    return PROVIDER.place(dc) if dc else None
+
+
+def fit(o, need):
+    """Does the workflow suit this machine? 'no': its models do not fit on the disk. 'tight': the largest one is bigger
+    than the GPU's memory; ComfyUI can keep part of it in normal memory, which is slower and may fail. Otherwise None.
+    An estimate from file sizes: what a workflow really uses also depends on its settings."""
+    if not need:
+        return None
+    if not o.get("disk_id") and o.get("disk_gb") and need["bytes"] / 1e9 + 40 > o["disk_gb"]:      # 40: system, ComfyUI, results
+        return "no"
+    if o.get("vram_gib") and need["largest"] and need["largest"]["bytes"] > 0.95 * o["vram_gib"] * 2**30:
+        return "tight"
+    return None
+
+
+def auto_order(offs, choice, need):
+    """The order in which the Auto choices rent. Also used for the price shown before turning on, so that both agree."""
+    types = C["instance_types"] if choice != "cheapest" else []
+    return sorted((o for o in offs if fit(o, need) != "no"), key=lambda o: (
+        bool(o.get("failed")), fit(o, need) == "tight", bool(o.get("slow")),
+        types.index(o["name"]) if o["name"] in types else len(types), o["cost_per_hour_cents"] or 0))
+
+
+def current_need():
+    n = RT.need
+    return n if n and time.time() - n["at"] < 3600 else None
+
+
+def alternative(st):
+    """The cheapest other GPU to switch to from a slow place: somewhere else, with at least as much memory."""
+    ok = [o for o in RT.offers or [] if o["datacenter"] != st.get("datacenter") and not o.get("slow") and not o.get("failed")
+          and o.get("cheap_ok") and (o["vram_gib"] or 0) >= (st.get("vram_gib") or 0) and fit(o, RT.start_need) is None]
+    return min(ok, key=lambda o: o["cost_per_hour_cents"] or 0) if ok else None
+
+
 def all_offers():
     """Every free NVIDIA machine with GPU_COUNT GPUs, one entry per variant and datacenter, cheapest first."""
-    out = [{**o, "failed": recent_failure(o["name"], o["datacenter"])} for o in PROVIDER.offers(C["gpu_count"])]
+    out = [{**o, "failed": recent_failure(o["name"], o["datacenter"]), "place": place_name(o["datacenter"]),
+            **place_memory(o["datacenter"])} for o in PROVIDER.offers(C["gpu_count"])]
+    looks = collections.Counter((o["brand"], o["vram_gib"], o["place"]) for o in out)
+    for o in out:                    # two datacenters in one place: say which
+        if looks[(o["brand"], o["vram_gib"], o["place"])] > 1 and o["place"] != o["datacenter"]:
+            o["place"] += f" ({o['datacenter']})"
     out.sort(key=lambda o: (o["cost_per_hour_cents"] or 0, o["name"], o["datacenter"]))
     return out
 
@@ -390,23 +466,18 @@ def auto_ok(o):
             and (not C["instance_types"] or o["name"] in C["instance_types"]) and cheap_ok(o))
 
 
-def candidates(choice=None, skip_failed=True, strict=False):
+def candidates(choice=None, strict=False):
     """What to rent, best first. choice: 'variant|datacenter' (or a bare variant) from the dropdown,
     None/'auto' for the cheapest machine matching GPU_MATCH, or 'cheapest' for the cheapest machine of any
     GPU (both under MAX_PRICE_PER_HOUR). The auto modes put places tagged 'failed' last, and leave them out
-    when strict (retrying after a failure); a hand-picked place is tried anyway."""
+    when strict (retrying after a failure); a hand-picked place is tried anyway. Before price come also whether the
+    workflow's models fit and whether setting up was slow there."""
     offs = all_offers()
     if choice and choice not in AUTO_CHOICES:
         name, _, dc = choice.partition("|")
         return [o for o in offs if o["name"] == name and (not dc or o["datacenter"] == dc)]
     ok = cheap_ok if choice == "cheapest" else auto_ok
-    cands = [o for o in offs if ok(o)]
-    if C["instance_types"] and choice != "cheapest":
-        cands.sort(key=lambda o: C["instance_types"].index(o["name"]))
-    if skip_failed:
-        good = [o for o in cands if not o["failed"]]
-        cands = good if strict else good + [o for o in cands if o["failed"]]
-    return cands
+    return [o for o in auto_order([o for o in offs if ok(o)], choice or "auto", RT.start_need) if not (strict and o["failed"])]
 
 
 def offers(refresh=False):
@@ -469,12 +540,7 @@ def chosen_offer():
         name, _, dc = choice.partition("|")
         return next((o for o in offs if o["name"] == name and (not dc or o["datacenter"] == dc)), None)
     flag = "cheap_ok" if choice == "cheapest" else "auto_ok"
-    ok = [o for o in offs if o.get(flag)]
-    if not (C["instance_types"] and choice == "auto"):
-        ok.sort(key=lambda o: o["cost_per_hour_cents"] or 0)
-    else:
-        ok.sort(key=lambda o: C["instance_types"].index(o["name"]) if o["name"] in C["instance_types"] else 99)
-    return next((o for o in ok if not o.get("failed")), None) or (ok[0] if ok else None)
+    return next(iter(auto_order([o for o in offs if o.get(flag)], choice, current_need())), None)
 
 
 # ============================================================================= balance
@@ -697,10 +763,12 @@ def stream(st, remote, src="worker", on_line=None):
     try:
         for line in p.stdout:
             line = re.sub(r"\x1b\[[0-9;]*m", "", line.rstrip())
+            line, beat, rest = line.partition(HEARTBEAT)      # can land at the end of a line that is still being written
             if line:
                 log(line, src)
-                if on_line:
-                    on_line(line)
+            for part in (line, beat + rest):
+                if part and on_line:
+                    on_line(part)
         p.wait()
     finally:
         RT.proc = None
@@ -882,6 +950,49 @@ def head_size(url):
     return None
 
 
+MODEL_FILE = re.compile(r"^[^\n]{1,200}\.(safetensors|sft|ckpt|pt|pth|gguf|bin|onnx)\Z", re.I)
+
+
+def unlinked_models(graph, linked):
+    """Names of model files the workflow uses without saying where to get them. Muted and bypassed nodes do not count."""
+    found = set()
+
+    def walk(g):
+        for n in g.get("nodes") or []:
+            if n.get("mode") in (2, 4) or "Note" in str(n.get("type")):
+                continue
+            v = n.get("widgets_values")
+            for x in (v.values() if isinstance(v, dict) else v if isinstance(v, list) else []):
+                if isinstance(x, str) and MODEL_FILE.match(x):
+                    found.add(re.split(r"[/\\]", x)[-1])
+        for sg in ((g.get("definitions") or {}).get("subgraphs") or []):
+            walk(sg)
+    walk(graph)
+    return sorted(found - linked)
+
+
+def workflow_need(graph):
+    """What a workflow has to download, and how big that is."""
+    items, bad = validate_models(extract_models(graph))
+    items = items[:100]
+    todo = [m["url"] for m in items if m["url"] not in RT.sizes]
+    if todo:
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            for url, size in zip(todo, pool.map(head_size, todo)):
+                if size:                                   # otherwise ask again next time
+                    RT.sizes[url] = size
+        while len(RT.sizes) > 2000:
+            RT.sizes.pop(next(iter(RT.sizes)))
+    files = [{**m, "bytes": RT.sizes.get(m["url"])} for m in items]
+    known = [f for f in files if f["bytes"]]
+    big = max(known, key=lambda f: f["bytes"], default=None)
+    linked = {f["name"] for f in files}
+    return {"files": files, "bytes": sum(f["bytes"] for f in known), "unknown": len(files) - len(known),
+            "largest": {"name": big["name"], "bytes": big["bytes"]} if big else None,
+            "unlinked": (unlinked_models(graph, linked) + [str((b["item"] or {}).get("name"))[:200] for b in bad
+                                                           if isinstance(b["item"], dict)])[:20], "at": time.time()}
+
+
 def secret(name):
     try:
         return (SECRETS / name).read_text().strip()
@@ -1041,8 +1152,68 @@ def bootstrap_env():
     return " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
 
 
+# Files of hundreds of MB that stay where they are, from the sites that the setup and the models come from.
+SPEED_TESTS = {
+    "PyPI": "https://files.pythonhosted.org/packages/5b/29/6b277e63c92d91f9cb4d1a3a554e148983de39d54baa652bb52c798af78e/"
+            "nvidia_nccl_cu13-2.32.3-py3-none-manylinux_2_27_x86_64.whl",
+    "PyTorch": "https://download.pytorch.org/whl/cu130/torch-2.14.1%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl",
+    "Hugging Face": "https://huggingface.co/Comfy-Org/z_image_turbo/resolve/main/split_files/vae/ae.safetensors",
+}
+
+
+def measure_speed(st):
+    """MB/s from each site, for at most 4 seconds and 40 MB each. Sites that answer oddly are left out; {} if nothing works."""
+    script = "".join(f"curl -sL -m 4 -r 0-40000000 -o /dev/null -w '%{{http_code}} %{{speed_download}}\\n' {shlex.quote(u)}; "
+                     for u in SPEED_TESTS.values()) + "true"
+    try:
+        lines = ssh_run(st, script, timeout=40, check=False).stdout.split("\n")
+    except Exception as e:
+        log(f"speed check skipped: {e}")
+        return {}
+    out, no_answer = {}, []
+    for site, line in zip(SPEED_TESTS, lines):
+        try:
+            code, speed = line.split()
+            if code in ("200", "206"):
+                out[site] = round(float(speed.replace(",", ".")) / 1e6, 2)
+            elif code == "000":
+                no_answer.append(site)
+        except ValueError:
+            pass
+    return {**out, **{s: 0.0 for s in no_answer}} if out else {}
+
+
+def check_speed(choice, may_move):
+    """Before anything is installed: is this a place where that will take forever? An Auto choice moves on once."""
+    st = snapshot()
+    if st.get("setup_done") or st.get("boot_disk") or st.get("speed_checked") or C["min_speed"] <= 0:
+        return
+    set_state(detail="Checking how fast it can download")
+    speeds = measure_speed(st)
+    check_cancel()
+    set_state(speed_checked=True)
+    if not speeds:
+        return
+    log("download speed: " + ", ".join(f"{k} {v:g} MB/s" for k, v in speeds.items()))
+    dc, crawl = st.get("datacenter"), {k: v for k, v in speeds.items() if v < C["min_speed"]}
+    remember_place(dc, slow=bool(crawl), speeds=speeds)
+    if not crawl:
+        return
+    where = " and ".join(f"{k} ({v:.2f} MB/s)" for k, v in crawl.items())
+    if choice in AUTO_CHOICES and may_move:
+        o = next((o for o in candidates(choice, strict=True) if not o["slow"] and fit(o, RT.start_need) is None), None)
+        if o:
+            raise SlowPlace(f"downloads from {where} crawl in {place_name(dc)}")
+    set_state(slow_note=f"Downloads from {where} crawl on this machine, so the setup can take very long.")
+    offers(refresh=True)                     # for the suggestion where to switch to
+    alert("warn", "This GPU downloads slowly", f"{place_name(dc)}: {where}. The setup goes on, but can take very long. "
+          "You can switch to a GPU somewhere else in the GPU menu or the control panel.")
+
+
 def setup_worker(st, preload, extra_models):
-    set_state(detail="Copying setup files to the worker")
+    RT.setup_bytes, RT.setup_seen = None, 0.0
+    RT.setup_hist.clear()
+    set_step("install", "Copying setup files to the worker")
     ssh_run(st, f"mkdir -p ~/{REMOTE_DIR}/logs")
     scp_put(st, WORKER_FILES / "bootstrap.sh", f"{REMOTE_DIR}/bootstrap.sh")
     extra_nodes = WORKER_FILES / "worker-nodes.txt"
@@ -1058,17 +1229,14 @@ def setup_worker(st, preload, extra_models):
     items, bad = validate_models(items)
     for b in bad:
         log(f"preload skipped {b['item']}: {b['why']}")
+    set_state(start_models=bool(items), start_models_bytes=sum(RT.sizes.get(m["url"]) or 0 for m in items))
     put_text(st, f"~/{REMOTE_DIR}/models.txt", models_txt(items))
     push_secrets(st)
     push_nodes(st)
     check_cancel()
-
-    def on_line(line):
-        if line.startswith("== "):
-            set_state(detail=f"Setting up: {line[3:]}")
     remote = (f"cd ~/{REMOTE_DIR} && {bootstrap_env()} bash bootstrap.sh all 2>&1 | tee -a logs/bootstrap.log; "
               f"exit ${{PIPESTATUS[0]}}")
-    stream(st, "bash -lc " + shlex.quote(remote), on_line=on_line)
+    stream(st, "bash -lc " + shlex.quote(remote), on_line=setup_line)
     set_state(setup_done=True)
 
 
@@ -1092,6 +1260,116 @@ def sync_nodes_job():
     finally:
         RT.busy_tasks.discard("nodes")
         set_state(last_activity=time.time())
+
+
+# ============================================================================= progress of a start
+# What a start is doing, in words for somebody who has never done this. A start takes minutes and is silent for much of
+# that, which looks like a hang. The pages and comfy-tap show what progress() says.
+HEARTBEAT = "@@ "                     # bootstrap.sh reports "@@ disk BYTES" every 10 s while it sets the machine up
+STEPS = {                             # key: (name, what happens, minutes after which it counts as slow)
+    "rent": ("Rent a GPU", "Asking {provider} for a machine.", 3),
+    "boot": ("Wait for the machine to boot", "It is a whole computer starting up, so this usually takes a minute or two. "
+             "If it never answers, it is turned off for you.", 5),
+    "install": ("Install ComfyUI on it", "Downloading and installing ComfyUI, PyTorch and your custom nodes: several GB. "
+                "This is usually the longest step, and it can stay here for many minutes.", 12),
+    "models": ("Finish downloading models", "The models you chose{size} are still downloading. Large ones take a while.", None),
+    "launch": ("Start ComfyUI and connect", "Nearly there: starting ComfyUI on the GPU and connecting to it.", 4),
+}
+
+
+def set_step(step, detail):
+    now = time.time()
+    with _state_lock:
+        if STATE.get("step") != step:
+            STATE.update(step=step, step_at=now)
+        STATE["detail"] = detail
+        _write_state()
+
+
+def setup_line(line):
+    """Follows bootstrap.sh by its output."""
+    if line.startswith(HEARTBEAT):
+        try:
+            RT.setup_bytes, RT.setup_seen = max(0, int(line.split()[2])), time.time()
+            RT.setup_hist.append((RT.setup_seen, RT.setup_bytes))
+        except (IndexError, ValueError):
+            pass
+        return
+    if not line.startswith("== "):
+        return
+    what = line[3:]
+    if what in ("Models", "Done"):            # "Models" heads the log of the downloads, shown after they have finished
+        return
+    step = st_get("step") or "install"
+    if what == "ComfyUI service":
+        step = "launch"
+    elif what == "Waiting for model downloads" and st_get("start_models"):
+        step = "models"
+    set_step(step, f"Setting up: {what}")
+
+
+def crawling():
+    """MB added to the machine's disk in the last 3 minutes if that is hardly anything, or None."""
+    hist = list(RT.setup_hist)
+    old = [b for t, b in hist if t <= hist[-1][0] - 170] if hist else []
+    if not old:
+        return None
+    mb = max(0, hist[-1][1] - old[-1]) / 1e6
+    return mb if mb < 30 else None
+
+
+def progress(st):
+    """The steps of the start that is running, or None. 'silent' means that the machine stopped reporting: only then
+    might something really be stuck."""
+    if st["phase"] != "starting" or st.get("step") not in STEPS:
+        return None
+    now, cur = time.time(), st["step"]
+    keys = [k for k in STEPS if k != "models" or st.get("start_models")]
+    if cur not in keys:
+        keys = list(STEPS)
+    at = keys.index(cur)
+    step_s = max(0, now - (st.get("step_at") or now))
+    name, hint, slow_after = STEPS[cur]
+    size = st.get("start_models_bytes")
+    hint = hint.format(provider=PROVIDER.label, size=f" ({size / 1e9:.1f} GB)" if size else "")
+    resumed = bool(st.get("boot_disk") or (cur == "rent" and (st.get("gpu_choice") or "").startswith("disk:")))
+    if resumed and cur == "install":
+        hint = "Most of it is already on the saved disk, so this should be short."
+    in_setup = cur in ("install", "models", "launch") and RT.setup_seen and not st.get("setup_done")
+    quiet = now - RT.setup_seen if in_setup else 0
+    silent = quiet > 60
+    slow = slow_after is not None and step_s > slow_after * 60
+    crawl = crawling() if cur == "install" and not silent else None
+    if silent:
+        note = (f"The machine has not reported for {quiet / 60:.0f} min. If that does not change soon, look at the log in the "
+                "control panel, or turn the GPU off and try another.")
+    elif crawl is not None:
+        note = f"Very little is arriving: {crawl:.0f} MB in the last 3 minutes. At this rate it can take very long."
+    elif st.get("slow_note") and cur == "install":
+        note = st["slow_note"]
+    elif slow and in_setup:
+        note = "This is taking longer than usual, but the machine is still reporting, so it is working."
+    elif slow:
+        note = "This is taking longer than usual."
+    else:
+        note = ""
+    other = alternative(st) if silent or crawl is not None or (st.get("slow_note") and cur == "install") else None
+    return {
+        "switch": {"choice": f"{other['name']}|{other['datacenter']}", "label": f"{other['brand']} in {other['place']}",
+                   "cents": other["cost_per_hour_cents"]} if other else None,
+        "elapsed_s": max(0, now - (st.get("start_at") or st.get("step_at") or now)), "step_s": step_s,
+        "step": at + 1, "steps": [{"name": STEPS[k][0], "state": "done" if i < at else "now" if i == at else "next"}
+                                  for i, k in enumerate(keys)],
+        "name": name, "hint": hint, "note": note, "silent": silent,
+        "setup_bytes": RT.setup_bytes if in_setup and cur != "launch" else None,
+        "expect": ("Resuming from a saved disk usually takes a few minutes." if resumed else
+                   "Usually 3 to 5 minutes in all; on a slow machine up to half an hour.")
+                  + (" Choosing models to download first adds to that." if st.get("start_models") else ""),
+        "tips": ["You can close this page or keep building your workflow: your server does the work.",
+                 "Wait for \"On\" before you press Run. Until then, Run uses your server's own processor, which is very slow."]
+                + (["The GPU is billed from the moment it is rented, so also during the setup. Turn off stops it at any time."]
+                   if st.get("instance_id") else []),
+    }
 
 
 # ============================================================================= on / off
@@ -1125,10 +1403,49 @@ def start_worker(preload=None, extra_models=None):
                            f"(the {money(floor_cents())} cutoff plus {C['start_min_minutes']:g} min of GPU time). Top up or lower the cutoff first.")
         RT.cancel.clear()
         RT.warned.discard("idle")
-        set_state(phase="starting", detail="Starting", stop_reason=None, failure_at=None)
+        RT.start_need, RT.start_args = current_need(), (preload or [], extra_models or [])
+        set_state(phase="starting", detail="Starting", stop_reason=None, failure_at=None, start_at=time.time(),
+                  start_models=bool(preload or extra_models), step=None)
+        set_step("boot" if st.get("instance_id") else "rent", "Starting")
         RT.provision_thread = threading.Thread(target=provision, args=(preload or [], extra_models or []), daemon=True)
         RT.provision_thread.start()
-    return True, "Starting the worker."
+    return True, "Starting the GPU worker. This takes a few minutes."
+
+
+def switch_worker(choice, max_cents):
+    """Ends a worker that is still being set up and starts another instead. The new one must be free at the price that was
+    shown, before anything is ended."""
+    if st_get("phase") not in ("starting", "error") or not st_get("instance_id"):
+        return False, "There is no start to switch."
+    o = next((o for o in offers(refresh=True) if f"{o['name']}|{o['datacenter']}" == choice), None)
+    if not o:
+        return False, "That GPU is no longer free. Nothing was changed."
+    if (o["cost_per_hour_cents"] or 0) > max_cents + 0.01:
+        return False, f"That GPU now costs {money(o['cost_per_hour_cents'])}/h. Nothing was changed."
+    args = RT.start_args
+    token = RT.switching = object()
+    ok, msg = stop_worker("switched to another GPU")
+    if not ok:
+        RT.switching = None
+        return False, msg
+
+    def go():
+        deadline = time.time() + 300
+        while st_get("phase") != "off" or (RT.provision_thread and RT.provision_thread.is_alive()):
+            if RT.switching is not token or time.time() > deadline:       # turned off meanwhile, or it will not end
+                break
+            time.sleep(0.5)
+        if RT.switching is not token:
+            return
+        RT.switching = None
+        if st_get("phase") != "off":
+            return alert("error", "Did not switch", "The old machine did not end in time, so no new one was rented.")
+        set_state(gpu_choice=choice)
+        ok, msg = start_worker(*args)
+        if not ok:
+            alert("error", "Did not switch", msg)
+    threading.Thread(target=go, daemon=True).start()
+    return True, f"Switching to {o['brand']} in {o['place']} at {money(o['cost_per_hour_cents'])}/h."
 
 
 def provision(preload, extra_models):
@@ -1147,7 +1464,12 @@ def provision(preload, extra_models):
                 wait_ssh()
                 mark_node(st_get("node_id"), "good", st_get("instance_type"), st_get("datacenter"))
                 add_extra_keys(snapshot())
+                check_speed(choice, may_move=retries < C["rent_retries"])
                 break
+            except SlowPlace as e:
+                retries += 1
+                alert("warn", "Slow downloads: trying a GPU somewhere else", f"{e}. Ended it before installing anything.")
+                abandon_instance(st_get("instance_id"))
             except KeyRefused as e:
                 disk = st_get("boot_disk")
                 abandon_instance(st_get("instance_id"))
@@ -1193,7 +1515,7 @@ def provision(preload, extra_models):
         if fresh_setup:
             setup_worker(st, preload, extra_models)     # preloads download during the setup
         check_cancel()
-        set_state(detail="Connecting")
+        set_step("launch", "Connecting")
         TUNNEL.ensure(snapshot())
         deadline = time.time() + 180
         while True:
@@ -1210,6 +1532,10 @@ def provision(preload, extra_models):
             raise Cancelled()
         set_state(phase="on", detail="Ready", ready_at=time.time(), last_activity=time.time(), failure_at=None)
         record_good_session(st_get("instance_type"), st_get("datacenter"))
+        st = snapshot()
+        if fresh_setup and not st.get("boot_disk") and not st.get("start_models"):        # models would blur the comparison
+            mins = (time.time() - (st.get("rented_at") or t0)) / 60
+            remember_place(st.get("datacenter"), ready_min=round(mins, 1), slow=mins > 15)
         alert("info", "GPU worker is on",
               f"{dev.get('name', 'GPU')}, {dev.get('vram_total', 0) / 2**30:.0f} GiB, ready in "
               f"{(time.time() - t0) / 60:.1f} min at {money(st_get('cost_per_hour_cents'))}/h"
@@ -1293,14 +1619,15 @@ def rented(iid, o, pending, disk_id=None):
     set_state(instance_id=iid, instance_type=o["name"], cost_per_hour_cents=cost, rented_at=time.time(),
               datacenter=o["datacenter"], setup_done=False, gpu_brand=o["brand"],
               local_port=TUNNEL_PORT, last_activity=time.time(), host=None, ssh_port=None, user=None,
-              node_id=None, pending_at_start=pending, boot_disk=disk_id)
+              node_id=None, pending_at_start=pending, boot_disk=disk_id, vram_gib=o["vram_gib"], speed_checked=False,
+              slow_note=None)
     alert("info", "Resumed a GPU worker from its saved disk" if disk_id else "Rented a GPU worker",
           f"{o['brand']} {o['vram_gib']} GB, {o['name']} in {o['datacenter']} at {money(cost)}/h (instance {iid[:8]}).")
 
 
 def rent_saved(disk_id):
     """Rents the machine that has the saved disk, and boots from it. Raises NoWorker if that is not possible now."""
-    set_state(detail="Looking for the saved disk")
+    set_step("rent", "Looking for the saved disk")
     fresh = "Pick a GPU in the dropdown for a normal start."
     d = next((d for d in saved_disks(all_offers()) if d["disk_id"] == disk_id), None)
     if not d:
@@ -1326,7 +1653,7 @@ def rent_saved(disk_id):
 def rent_new(choice="auto", strict=False):
     if choice.startswith("disk:"):
         return rent_saved(choice[5:])
-    set_state(detail="Finding a free GPU" if choice in AUTO_CHOICES else f"Renting {choice.split('|')[0]}")
+    set_step("rent", "Finding a free GPU" if choice in AUTO_CHOICES else f"Renting {choice.split('|')[0]}")
     cands = candidates(choice, strict=strict)
     if not cands:
         if choice not in AUTO_CHOICES:
@@ -1363,6 +1690,7 @@ def rent_new(choice="auto", strict=False):
 
 def wait_vm():
     iid = st_get("instance_id")
+    set_step("boot", "Waiting for the VM")
     deadline = time.time() + 25 * 60
     while True:
         check_cancel()
@@ -1677,7 +2005,7 @@ def status():
         up = now - (st.get("rented_at") or now)
         inst = {"id": st["instance_id"], "type": st.get("instance_type"), "cost_per_hour_cents": rate,
                 "rented_at": st.get("rented_at"), "uptime_s": up, "cost_so_far_cents": up / 3600 * rate,
-                "datacenter": st.get("datacenter"), "status": RT.inst.status if RT.inst else None,
+                "datacenter": st.get("datacenter"), "place": place_name(st.get("datacenter")), "status": RT.inst.status if RT.inst else None,
                 "node_id": st.get("node_id"),
                 "ssh": f"ssh -p {st['ssh_port']} {st['user']}@{st['host']}" if st.get("host") else None}
     w = None
@@ -1689,9 +2017,10 @@ def status():
              "queue_running": len(q.get("queue_running") or []), "queue_pending": len(q.get("queue_pending") or []),
              "error": RT.worker_err}
     idle_for = now - (st.get("last_activity") or now) if st["phase"] == "on" else 0
+    need = current_need()
     runway = (eff - floor_cents()) / rate * 60 if (eff is not None and rate and inst) else None
     return {
-        "phase": st["phase"], "detail": st.get("detail", ""), "instance": inst, "worker": w,
+        "phase": st["phase"], "detail": st.get("detail", ""), "progress": progress(st), "instance": inst, "worker": w,
         "balance": {"cents": RT.balance, "effective_cents": eff, "pending_cents": RT.pending,
                     "checked_at": RT.balance_at if RT.balance is not None else None, "error": RT.balance_err,
                     "floor_cents": floor_cents(), "warn_cents": warn_cents(), "margin_cents": guard_margin(rate),
@@ -1704,8 +2033,10 @@ def status():
         "last_session": st.get("last_session"),
         "offer": chosen_offer(),
         "gpu_choice": st.get("gpu_choice") or "auto",
-        "offers": RT.offers or [],
-        "disks": RT.disks,
+        "offers": [{**o, "fit": fit(o, need)} for o in RT.offers or []],
+        "need": need,
+        "offers_error": RT.offers_err,
+        "disks": [{**d, "fit": fit(d, need)} for d in RT.disks],
         "api_key_present": PROVIDER.key_present(),
         "provider": {"label": PROVIDER.label, "console_url": PROVIDER.console_url, "keeps_disks": PROVIDER.keeps_disks},
         "ssh_public_key": SSH_KEY.with_name(SSH_KEY.name + ".pub").read_text().strip() if SSH_KEY.exists() else None,
@@ -1912,10 +2243,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if not GPU_CHOICE.match(g):
                     return self._send(400, {"ok": False, "message": "bad GPU choice"})
                 set_state(gpu_choice=g)
+            RT.switching = None
             preload = [str(x) for x in (body.get("preload") or C["default_preload"])][:40]
             ok, msg = start_worker(preload, body.get("models") or [])
             return self._send(200 if ok else 409, {"ok": ok, "message": msg})
+        if path == "/api/switch":
+            ok, msg = switch_worker(str(body.get("choice")), float(body.get("max_cents") or 0))
+            return self._send(200 if ok else 409, {"ok": ok, "message": msg})
+        if path == "/api/workflow":          # the workflow open in ComfyUI: how big are its models? null forgets it
+            wf = body.get("workflow")
+            RT.need = workflow_need(wf) if isinstance(wf, dict) else None
+            return self._send(200, {"ok": True, "need": RT.need})
         if path == "/api/off":
+            RT.switching = None
             ok, msg = stop_worker("turned off")
             return self._send(200, {"ok": ok, "message": msg})
         if path == "/api/idle":

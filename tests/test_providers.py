@@ -316,6 +316,7 @@ class AnotherProvider(unittest.TestCase):
             self.patch(ctl, name, lambda: None)
         for name in ("add_extra_keys", "setup_worker", "wipe_secrets"):
             self.patch(ctl, name, lambda *a: None)
+        self.patch(ctl, "measure_speed", lambda st: {})
         self.patch(ctl.TUNNEL, "ensure", lambda st: True)
         self.patch(ctl.TUNNEL, "stop", lambda st=None: None)
 

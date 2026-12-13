@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import threading
@@ -27,6 +28,7 @@ spec = importlib.util.spec_from_file_location("controller", ROOT / "controller" 
 ctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ctl)
 ctl.log = lambda *a, **k: None
+REAL_MEASURE = ctl.measure_speed
 
 GPU = {"name": "rtxpro6000.1", "gpu_count": 1, "cost_per_hour": 195, "vram": 96 * 2**30, "dram": 64 * 2**30,
        "disk": 750e9, "logical_cpu_count": 7, "available_nodes_per_dc": {"dc1": 1}}
@@ -98,6 +100,10 @@ class Base(unittest.TestCase):
         ctl.TUNNEL.ensure = lambda st: True
         ctl.TUNNEL.stop = lambda st=None: None
         ctl.poll_worker = lambda: None
+        ctl.measure_speed = lambda st: {}
+        ctl.RT.need = ctl.RT.start_need = ctl.RT.switching = None
+        ctl.RT.start_args, ctl.RT.sizes = ([], []), {}
+        ctl.RT.setup_hist.clear()
         ctl.RT.warned = set()
         ctl.RT.busy_tasks = set()
         ctl.RT.orphan_seen = {}
@@ -428,6 +434,366 @@ class SavedDisks(Base):
             self.assertTrue(ctl.GPU_CHOICE.match(good), good)
         for bad in ("", "disk:", "disk:../../x", "a|b|c", "a b", "disk:12345678-abcd-11f1-a000-000000000001;x"):
             self.assertFalse(ctl.GPU_CHOICE.match(bad), bad)
+
+
+class StartProgress(Base):
+    """What a start shows while it runs, so that minutes of silence do not look like a hang."""
+    def starting(self, step="install", minutes=1.0, **kw):
+        now = time.time()
+        ctl.RT.setup_bytes, ctl.RT.setup_seen = None, 0.0
+        ctl.set_state(**{**dict(phase="starting", step=step, step_at=now - minutes * 60, start_at=now - minutes * 60 - 60,
+                                start_models=False, instance_id="w1", cost_per_hour_cents=195.0, rented_at=now), **kw})
+
+    def now(self):
+        return ctl.status()["progress"]
+
+    def test_only_while_starting(self):
+        for phase in ("off", "on", "stopping", "error"):
+            self.starting(phase=phase)
+            self.assertIsNone(self.now())
+        self.starting()
+        self.assertEqual([s["state"] for s in self.now()["steps"]], ["done", "done", "now", "next"])
+
+    def test_state_from_before_this_existed(self):
+        ctl.set_state(phase="starting", detail="Starting")
+        self.assertIsNone(self.now())
+
+    def test_a_start_goes_through_the_steps_in_order(self):
+        seen = []
+        real = ctl.set_step
+        def note(step, detail):
+            real(step, detail)
+            if not seen or seen[-1] != step:
+                seen.append(step)
+        def setup(st, preload, extra):
+            ctl.set_step("install", "Copying setup files to the worker")
+            for line in ("== Machine", "== System packages", "== ComfyUI (v1)", "== Custom nodes", "== Waiting for model downloads",
+                         "== Models", "== ComfyUI service", " ready", "== Done"):
+                ctl.setup_line(line)
+        def vm():
+            ctl.set_step("boot", "Waiting for the VM")
+        ctl.set_state(gpu_choice="auto", phase="starting", start_models=True)
+        ctl.RT.worker_err = None
+        with mock.patch.object(ctl, "set_step", note), mock.patch.object(ctl, "setup_worker", setup), \
+                mock.patch.object(ctl, "wait_vm", vm), mock.patch.object(ctl, "wait_ssh", lambda: None), \
+                mock.patch.object(ctl, "worker_ssh_keys", lambda: []), mock.patch.object(ctl, "add_extra_keys", lambda st: None):
+            ctl.provision([], [])
+        self.assertEqual(seen, ["rent", "boot", "install", "models", "launch"])
+        self.assertEqual(ctl.st_get("phase"), "on")
+
+    def test_models_are_a_step_only_when_some_were_chosen(self):
+        self.starting()
+        ctl.setup_line("== Waiting for model downloads")
+        self.assertEqual((self.now()["step"], len(self.now()["steps"])), (3, 4))
+        self.starting(start_models=True)
+        ctl.setup_line("== Waiting for model downloads")
+        self.assertEqual((self.now()["step"], len(self.now()["steps"])), (4, 5))
+
+    def test_the_clock_of_a_step_is_not_reset_by_news_about_it(self):
+        self.starting(minutes=4)
+        ctl.setup_line("== Custom nodes")
+        self.assertAlmostEqual(self.now()["step_s"], 240, delta=2)
+        self.assertAlmostEqual(self.now()["elapsed_s"], 300, delta=2)
+        ctl.setup_line("== ComfyUI service")
+        self.assertLess(self.now()["step_s"], 2)
+
+    def test_slow_but_reporting_is_not_called_stuck(self):
+        self.starting(minutes=20)
+        ctl.setup_line("@@ disk 3000000000")
+        g = self.now()
+        self.assertEqual((g["setup_bytes"], g["silent"]), (3000000000, False))
+        self.assertIn("still reporting", g["note"])
+        ctl.RT.setup_seen -= 180
+        g = self.now()
+        self.assertTrue(g["silent"])
+        self.assertIn("has not reported for 3 min", g["note"])
+
+    def test_a_report_in_the_middle_of_a_line(self):
+        self.starting()
+        lines = []
+        with mock.patch.object(ctl, "ensure_master", lambda st: None), mock.patch.object(ctl, "log", lambda m, src="": lines.append(m)), \
+                mock.patch.object(ctl, "ssh_cmd", lambda st, remote: ["printf", "== ComfyUI service\\nwaiting..@@ disk 5\\n@@ disk 7\\n ready\\n"]):
+            ctl.stream({}, "x", on_line=ctl.setup_line)
+        self.assertEqual(lines, ["== ComfyUI service", "waiting..", " ready"])
+        self.assertEqual((ctl.RT.setup_bytes, ctl.st_get("step")), (7, "launch"))
+
+    def test_odd_reports_are_ignored(self):
+        self.starting()
+        for line in ("@@ ", "@@ disk", "@@ disk x", "@@ disk -5"):
+            ctl.setup_line(line)
+        self.assertEqual(self.now()["setup_bytes"], 0)
+
+    def test_billing_is_mentioned_only_once_something_is_rented(self):
+        self.starting()
+        self.assertIn("billed", " ".join(self.now()["tips"]))
+        self.starting(step="rent", instance_id=None)
+        self.assertNotIn("billed", " ".join(self.now()["tips"]))
+
+    def test_a_saved_disk_is_expected_to_be_quicker(self):
+        self.starting(boot_disk="d1")
+        self.assertIn("already on the saved disk", self.now()["hint"])
+        self.assertNotIn("half an hour", self.now()["expect"])
+
+
+def offer(name, dc, cents, vram=24, disk=800, **kw):
+    return {**{"name": name, "datacenter": dc, "brand": name.upper(), "vram_gib": vram, "vcpu": 8, "ram_gib": 64, "disk_gb": disk,
+               "cost_per_hour_cents": cents, "free_nodes": 1}, **kw}
+
+
+def need(total_gb, largest_gb):
+    return {"files": [], "bytes": total_gb * 1e9, "unknown": 0, "unlinked": [], "at": time.time(),
+            "largest": {"name": "big.safetensors", "bytes": largest_gb * 1e9}}
+
+
+class Choosing(Base):
+    """Places that were slow, and workflows that need room."""
+    FAST, SLOW = {"PyPI": 20.0, "PyTorch": 30.0}, {"PyPI": 0.06, "PyTorch": 6.8}
+
+    def setUp(self):
+        super().setUp()
+        self.market = [offer("small", "ap-east-tw-1", 25, 16), offer("mid", "usny-1", 40, 24), offer("large", "ustx-1", 190, 96),
+                       offer("dear", "ustx-1", 900, 96)]
+        self.rents, self.speed = [], {}
+        ctl.set_state(gpu_choice="cheapest")
+        def rent(o, keys, name, tag, node_id=None, disk_id=None):
+            self.rents.append(o["name"])
+            self.cloud.add("m%d" % len(self.rents), [tag])
+            return "m%d" % len(self.rents)
+        def patch(obj, name, value):
+            m = mock.patch.object(obj, name, value)
+            m.start()
+            self.addCleanup(m.stop)
+        patch(ctl.PROVIDER, "offers", lambda n: [dict(o) for o in self.market])
+        patch(ctl.PROVIDER, "rent", rent)
+        patch(ctl, "measure_speed", lambda st: self.speed.get(st["datacenter"], self.FAST))
+        patch(ctl, "worker_ssh_keys", lambda: [])
+        patch(ctl, "setup_worker", lambda *a: None)
+        for name in ("wait_vm", "wait_ssh"):
+            patch(ctl, name, lambda: None)
+        for name in ("add_extra_keys", "wipe_secrets"):
+            patch(ctl, name, lambda st: None)
+        ctl.RT.worker = ctl.RT.worker_err = None
+
+    def start(self, choice="cheapest"):
+        ctl.offers(refresh=True)
+        ctl.set_state(phase="starting", gpu_choice=choice)
+        ctl.RT.start_need = ctl.current_need()
+        ctl.provision([], [])
+        return self.rents
+
+    def shown(self, choice="cheapest"):
+        ctl.offers(refresh=True)
+        ctl.set_state(gpu_choice=choice)
+        o = ctl.chosen_offer()
+        return o and o["name"]
+
+    def test_auto_moves_on_once_from_a_slow_place(self):
+        self.speed = {"ap-east-tw-1": self.SLOW}
+        self.assertEqual(self.start(), ["small", "mid"])
+        self.assertEqual((self.cloud.terminated, ctl.st_get("phase")), (["m1"], "on"))
+        self.assertIn("somewhere else", self.alerts())
+
+    def test_two_slow_places_do_not_start_a_tour(self):
+        self.speed = {"ap-east-tw-1": self.SLOW, "usny-1": self.SLOW}
+        self.assertEqual(self.start(), ["small", "mid"])
+        self.assertEqual((self.cloud.terminated, ctl.st_get("phase")), (["m1"], "on"))
+
+    def test_a_slow_place_is_kept_when_there_is_no_better_one_under_the_price_cap(self):
+        self.market = [self.market[0], self.market[3]]
+        self.speed = {"ap-east-tw-1": self.SLOW}
+        self.assertEqual(self.start(), ["small"])
+        self.assertEqual(self.cloud.terminated, [])
+
+    def test_a_gpu_picked_by_hand_is_never_replaced(self):
+        self.speed = {"ap-east-tw-1": self.SLOW}
+        self.assertEqual(self.start("small|ap-east-tw-1"), ["small"])
+        self.assertEqual(self.cloud.terminated, [])
+        self.assertIn("downloads slowly", self.alerts())
+
+    def test_no_measurement_changes_nothing(self):
+        self.speed = {"ap-east-tw-1": {}}
+        self.assertEqual(self.start(), ["small"])
+
+    def test_auto_avoids_a_place_that_was_slow_and_shows_that_before_renting(self):
+        ctl.remember_place("ap-east-tw-1", slow=True)
+        self.assertEqual(self.shown(), "mid")
+        self.assertEqual(self.start(), ["mid"])
+
+    def test_slow_is_forgotten_after_a_while(self):
+        ctl.remember_place("ap-east-tw-1", slow=True)
+        ctl.STATE["places"]["ap-east-tw-1"]["ts"] -= 15 * 86400
+        self.assertEqual(self.shown(), "small")
+
+    def test_a_quick_start_is_remembered(self):
+        self.start()
+        self.assertFalse(ctl.st_get("places")["ap-east-tw-1"]["slow"])
+        self.assertIsNotNone(ctl.st_get("places")["ap-east-tw-1"]["ready_min"])
+
+    def test_auto_takes_a_gpu_that_holds_the_largest_model(self):
+        ctl.RT.need = need(30, 20)
+        self.assertEqual(self.shown(), "mid")
+        ctl.RT.need = need(60, 40)
+        self.assertEqual(self.shown(), "large")
+        self.assertEqual(self.start(), ["large"])
+        ctl.RT.need = need(200, 150)                                         # none holds it: the cheapest, with a warning
+        self.assertEqual(self.shown(), "small")
+        self.assertEqual({o["fit"] for o in ctl.status()["offers"]}, {"tight"})
+
+    def test_a_disk_that_is_too_small_is_not_rented_by_auto(self):
+        self.market[0]["disk_gb"] = 100
+        ctl.RT.need = need(70, 10)
+        self.assertEqual(self.shown(), "mid")
+        self.market = self.market[:1]
+        self.assertIsNone(self.shown())
+        self.start()
+        self.assertEqual((self.rents, ctl.st_get("phase")), ([], "off"))
+        self.assertEqual(self.start("small|ap-east-tw-1"), ["small"])        # by hand it is the user's decision
+
+    def test_a_workflow_is_forgotten(self):
+        ctl.RT.need = {**need(60, 40), "at": time.time() - 3601}
+        self.assertEqual(self.shown(), "small")
+
+    def test_more_than_one_datacenter_in_one_place(self):
+        self.market.append(offer("small", "ap-east-tw-2", 26, 16))
+        ctl.offers(refresh=True)
+        self.assertEqual([o["place"] for o in ctl.RT.offers][:3], ["Taiwan (ap-east-tw-1)", "Taiwan (ap-east-tw-2)", "New York, US"])
+
+    # ---- switching
+    def slow_start(self):
+        ctl.offers(refresh=True)
+        self.cloud.add("w1", [ctl.TAG])
+        now = time.time()
+        ctl.set_state(phase="starting", step="install", step_at=now, start_at=now, instance_id="w1", datacenter="ap-east-tw-1",
+                      vram_gib=16, cost_per_hour_cents=25.0, rented_at=now, slow_note="slow", last_activity=now)
+
+    def settle(self):
+        for _ in range(60):
+            ctl.RT.inst_due = 0
+            ctl.guard_tick()
+            if ctl.st_get("phase") == "on" or ctl.RT.switching is None and ctl.st_get("phase") == "off":
+                return
+            time.sleep(0.1)
+
+    def test_the_switch_that_is_offered_works(self):
+        self.slow_start()
+        g = ctl.status()["progress"]["switch"]
+        self.assertEqual((g["choice"], g["cents"]), ("mid|usny-1", 40))
+        self.assertTrue(ctl.switch_worker(g["choice"], g["cents"])[0])
+        self.settle()
+        for _ in range(50):
+            if ctl.st_get("phase") == "on":
+                break
+            time.sleep(0.1)
+        self.assertEqual((self.cloud.terminated, self.rents, ctl.st_get("phase")), (["w1"], ["mid"], "on"))
+
+    def test_nothing_ends_when_the_other_gpu_is_gone_or_dearer(self):
+        self.slow_start()
+        self.market[1]["cost_per_hour_cents"] = 80
+        self.assertIn("now costs", ctl.switch_worker("mid|usny-1", 40)[1])
+        self.market.pop(1)
+        self.assertIn("no longer free", ctl.switch_worker("mid|usny-1", 40)[1])
+        self.assertEqual((self.cloud.terminated, ctl.st_get("phase")), ([], "starting"))
+
+    def test_turning_off_during_a_switch_rents_nothing(self):
+        self.slow_start()
+        ctl.switch_worker("mid|usny-1", 40)
+        ctl.RT.switching = None                                              # what /api/off does first
+        self.settle()
+        time.sleep(0.7)
+        self.assertEqual((self.rents, ctl.st_get("phase")), ([], "off"))
+
+    def test_a_running_worker_cannot_be_switched(self):
+        self.worker_on()
+        self.assertFalse(ctl.switch_worker("mid|usny-1", 40)[0])
+        self.assertEqual(self.cloud.terminated, [])
+
+    def test_crawling_is_noticed_during_the_setup(self):
+        self.slow_start()
+        ctl.set_state(slow_note=None)
+        now = time.time()
+        ctl.RT.setup_seen, ctl.RT.setup_bytes = now, 3e9
+        ctl.RT.setup_hist.extend((now - 200 + 10 * i, 3e9 + 1e5 * i) for i in range(21))
+        g = ctl.status()["progress"]
+        self.assertIn("Very little is arriving", g["note"])
+        self.assertTrue(g["switch"])
+        ctl.RT.setup_hist.append((now, 4e9))
+        self.assertEqual(ctl.status()["progress"]["note"], "")
+
+
+class WorkflowModels(Base):
+    GRAPH = {"nodes": [
+        {"type": "UNETLoader", "widgets_values": ["big.safetensors"], "properties": {"models": [
+            {"name": "big.safetensors", "directory": "diffusion_models", "url": "https://huggingface.co/a/big.safetensors"}]}},
+        {"type": "LoraLoader", "widgets_values": ["sub/mine.safetensors", 1.0]},
+        {"type": "LoraLoader", "mode": 4, "widgets_values": ["bypassed.safetensors"]},
+        {"type": "MarkdownNote", "widgets_values": ["get note.safetensors"]}],
+        "definitions": {"subgraphs": [{"nodes": [{"type": "VAELoader", "properties": {"models": [
+            {"name": "vae.sft", "directory": "vae", "url": "https://huggingface.co/a/vae.sft"},
+            {"name": "bad.sft", "directory": "vae", "url": "https://elsewhere.example/bad.sft"}]}}]}]}}
+
+    def test_sizes(self):
+        sizes, asked = {"big": 12e9, "vae": None}, []
+        def head(url):
+            asked.append(url)
+            return sizes["vae" if "vae" in url else "big"]
+        with mock.patch.object(ctl, "head_size", head):
+            n = ctl.workflow_need(self.GRAPH)
+            self.assertEqual((n["bytes"], n["unknown"], n["largest"]["name"]), (12e9, 1, "big.safetensors"))
+            self.assertEqual(n["unlinked"], ["mine.safetensors", "bad.sft"])
+            self.assertFalse([u for u in asked if "elsewhere" in u])         # only from MODEL_HOSTS
+            ctl.workflow_need(self.GRAPH)
+            self.assertEqual(len(asked), 3)                                  # the known size is not asked again
+
+    def test_a_workflow_without_models(self):
+        n = ctl.workflow_need({"nodes": []})
+        self.assertEqual((n["files"], n["bytes"], n["largest"]), ([], 0, None))
+        self.assertIsNone(ctl.fit(offer("x", "y", 1), n))
+
+
+class SpeedCheck(Base):
+    def test_reading_the_answers(self):
+        real = REAL_MEASURE
+        def answer(text):
+            return mock.patch.object(ctl, "ssh_run", lambda *a, **k: mock.Mock(stdout=text))
+        with answer("200 60000\n206 6800000.5\n206 3715257\n"):
+            self.assertEqual(real({}), {"PyPI": 0.06, "PyTorch": 6.8, "Hugging Face": 3.72})
+        with answer("000 0\n206 6800000\n404 900\n"):
+            self.assertEqual(real({}), {"PyTorch": 6.8, "PyPI": 0.0})          # no connection is slow; a moved file is not
+        for text in ("", "000 0\n000 0\n000 0\n", "curl: not found"):
+            with answer(text):
+                self.assertEqual(real({}), {})
+
+
+class SetupScript(unittest.TestCase):
+    """The reports of worker/bootstrap.sh, with the real script but without installing anything."""
+    def run_all(self, base):
+        text = (ROOT / "worker" / "bootstrap.sh").read_text()
+        self.assertEqual(text.count("while sleep 10 "), 1)
+        text = text.replace("while sleep 10 ", "while sleep 0.2 ")
+        head, case = text.split('case "$STEP" in', 1)
+        stubs = "base() { %s; }; comfy() { :; }; nodes() { :; }; models() { :; }; service() { :; }\n" % base
+        with tempfile.TemporaryDirectory() as home:
+            (pathlib.Path(home) / "comfy-worker" / "ComfyUI" / ".git").mkdir(parents=True)
+            script = pathlib.Path(home) / "bootstrap.sh"
+            script.write_text(head + stubs + 'case "$STEP" in' + case)
+            t0 = time.time()
+            # As the controller runs it: the pipe closes only when nothing is left that can write to it.
+            p = subprocess.run(["bash", "-c", "bash bootstrap.sh all 2>&1 | cat; exit ${PIPESTATUS[0]}"], cwd=home, timeout=20,
+                               env={**os.environ, "HOME": home}, capture_output=True, text=True)
+            return p.returncode, p.stdout, time.time() - t0
+
+    def test_it_reports_and_ends(self):
+        code, out, secs = self.run_all("sleep 1.5")
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"@@ disk -?\d+\n")
+        self.assertIn("== Done", out)
+        self.assertLess(secs, 5)
+
+    def test_a_failed_setup_still_ends_with_its_error(self):
+        code, out, secs = self.run_all("sleep 0.5; die broken")
+        self.assertEqual(code, 1)
+        self.assertIn("ERROR: broken", out)
+        self.assertLess(secs, 5)
 
 
 class Tokens(Base):

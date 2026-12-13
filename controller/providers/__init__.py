@@ -117,6 +117,10 @@ class Base:
         raise NotImplementedError
 
     # ---- optional
+    def place(self, datacenter) -> str:
+        """Where a datacenter is, in words people know, such as "US West". The name itself if that is not clear."""
+        return datacenter
+
     def saved_disks(self, name) -> typing.List[dict]:
         """Disks left behind by ended machines called `name` that rent() can start from now:
         dicts with disk_id, node_id, type (an offer's `name`) and saved_at (seconds since 1970)."""

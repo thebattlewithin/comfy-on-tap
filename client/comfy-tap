@@ -9,6 +9,7 @@
   comfy-tap gpus          the GPUs free right now, fresh from the provider (* = the current choice)
   comfy-tap gpu CHOICE    pick one: a NAME|DATACENTER from `gpus`, auto (GPU_MATCH), or cheapest
   comfy-tap on [TEMPLATE ...]   rent and set up the worker (optionally preload template models)
+  comfy-tap switch        during a slow start: move to the better GPU that `status` suggests
   comfy-tap off           terminate the worker
   comfy-tap hold [MIN]    pause the idle guard (default 60 min)
   comfy-tap idle MIN      set the idle guard (0 = off)
@@ -105,6 +106,20 @@ def status():
     s = get("/api/status")
     b, i, w = s["balance"], s.get("instance"), s.get("worker")
     print("state      %s  %s" % (s["phase"], s.get("detail") or ""))
+    g = s.get("progress")
+    if g:
+        clock = lambda sec: "%d:%02d" % divmod(int(sec), 60)
+        print("starting   %s so far. %s" % (clock(g["elapsed_s"]), g["expect"]))
+        for x in g["steps"]:
+            now = x["state"] == "now"
+            print("           [%s] %s%s" % ({"done": "x", "now": ">"}.get(x["state"], " "), x["name"],
+                                          "  " + clock(g["step_s"]) if now else ""))
+        print("           " + g["hint"] + (" %.1f GB on its disk so far." % (g["setup_bytes"] / 1e9)
+                                           if (g.get("setup_bytes") or 0) >= 1e8 else ""))
+        if g["note"]:
+            print("           " + g["note"])
+        if g.get("switch"):
+            print("           %s is free at %s/h. To switch: comfy-tap switch" % (g["switch"]["label"], money(g["switch"]["cents"])))
     if i:
         print("worker     %s  %s/h  up %.0f min  ~%s so far" % (i["type"], money(i["cost_per_hour_cents"]),
                                                               i["uptime_s"] / 60, money(i["cost_so_far_cents"])))
@@ -137,27 +152,45 @@ def main():
         get("/api/offers?refresh=1")
         s = get("/api/status")
         mark = lambda k: "*" if s["gpu_choice"] == k else " "
-        print("%s cheapest   Auto: cheapest available" % mark("cheapest"))
-        print("%s auto       Auto: %s" % (mark("auto"), s["config"]["gpu_match"]))
+        offers = s.get("offers") or []             # only what can be rented now
+        if any(o.get("cheap_ok") for o in offers):
+            print("%s cheapest   Auto: cheapest available" % mark("cheapest"))
+        if any(o.get("auto_ok") for o in offers):
+            print("%s auto       Auto: %s" % (mark("auto"), s["config"]["gpu_match"]))
         if s.get("offer") and s["gpu_choice"] in ("auto", "cheapest"):
             print("             (now: %s %s in %s, %s/h)" % (s["offer"]["brand"], s["offer"]["name"], s["offer"]["datacenter"],
                                                        money(s["offer"]["cost_per_hour_cents"])))
-        for d in s.get("disks") or []:
+        for d in [d for d in s.get("disks") or [] if d["free"]]:
             key = "disk:" + d["disk_id"]
             print("%s %-44s %-14s %s/h  %s" % (mark(key), key, d["brand"], money(d.get("cost_per_hour_cents")),
-                                             "resume from saved disk" if d["free"] else "saved disk, machine busy now"))
-        for o in s.get("offers") or []:
+                                             "resume from saved disk"))
+        for o in offers:
             key = "%s|%s" % (o["name"], o["datacenter"])
             f = o.get("failed")
             note = "  FAILED (clears after %d more good session(s))" % f.get("good_needed", 0) if f else ""
             print("%s %-44s %-14s %3d GB  %s/h  %s%s" % (mark(key), key, o["brand"], o["vram_gib"],
-                                                       money(o["cost_per_hour_cents"]), o["free_nodes"], note))
+                                                       money(o["cost_per_hour_cents"]), o["free_nodes"],
+                                                       "  " + o["place"] + (", slow setup last time" if o.get("slow") else
+                                                       ", ready in %.0f min last time" % o["ready_min"] if o.get("ready_min") else "") + note))
+        if s.get("offers_error"):
+            print("Could not load the GPU list: %s" % s["offers_error"])
+        elif not offers:
+            print("No GPU is free right now.")
+        elif s["phase"] == "off" and not s.get("offer"):
+            print("Your saved choice (%s) is not available now. Pick one with: comfy-tap gpu CHOICE" % s["gpu_choice"])
     elif cmd == "gpu":
         post("/api/gpu", {"choice": a[1] if len(a) > 1 else "auto"})
     elif cmd == "on":
         post("/api/on", {"preload": a[1:]})
+        print("See how far it is with: comfy-tap status")
     elif cmd == "off":
         post("/api/off")
+    elif cmd == "switch":
+        g = (get("/api/status").get("progress") or {}).get("switch")
+        if not g:
+            sys.exit("There is nothing to switch: this is for a start that is slow, when a better GPU is free.")
+        if input("End the current machine and rent %s at %s/h? [y/N] " % (g["label"], money(g["cents"]))).strip().lower() in ("y", "yes"):
+            post("/api/switch", {"choice": g["choice"], "max_cents": g["cents"]})
     elif cmd == "hold":
         post("/api/hold", {"minutes": float(a[1]) if len(a) > 1 else 60})
     elif cmd == "idle":

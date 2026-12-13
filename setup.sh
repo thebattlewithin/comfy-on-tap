@@ -47,12 +47,18 @@ fi
 [ "${1:-}" != prepare ] || { echo "prepared; run ./setup.sh to build and start"; exit 0; }
 
 running="$(docker compose ps -q)"
+[ -n "$running" ] || echo "Building and starting. The first time this downloads a lot, so give it several minutes; it may pause on one line for a while."
 docker compose up -d --build --remove-orphans
 # The code is mounted into the containers, so an update needs a restart; a first install does not.
 [ -z "$running" ] || docker compose restart
 pw="$data/controller/secrets/panel_password"
 for _ in $(seq 30); do [ -s "$pw" ] && break; sleep 1; done
 echo
-echo "ComfyUI:        $(sed -n 's/^COMFY_PUBLIC_URL=//p' config.env)   (the first start takes a few minutes)"
+echo "ComfyUI:        $(sed -n 's/^COMFY_PUBLIC_URL=//p' config.env)"
 echo "Control panel:  $(sed -n 's/^CONTROLLER_PUBLIC_URL=//p' config.env)"
 echo "Password:       in $pw"
+if [ -z "$running" ]; then
+  echo
+  echo "ComfyUI still needs a few minutes for its first start, and its page does not open until then."
+  echo "To watch it:    docker compose logs -f comfy     (Ctrl+C stops watching, not ComfyUI)"
+fi

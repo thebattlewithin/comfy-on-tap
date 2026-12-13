@@ -81,7 +81,7 @@ async def ontap_action(request):
     action = request.match_info["action"]
     path = {"on": "/api/on", "off": "/api/off", "hold": "/api/hold", "idle": "/api/idle",
             "models": "/api/models/ensure", "nodes": "/api/nodes/sync", "gpu": "/api/gpu",
-            "floor": "/api/floor", "login": "/api/login"}.get(action)
+            "floor": "/api/floor", "workflow": "/api/workflow", "switch": "/api/switch", "login": "/api/login"}.get(action)
     if not path:
         return web.json_response({"ok": False, "message": "unknown action"}, status=404)
     body = await request.json() if request.can_read_body else {}

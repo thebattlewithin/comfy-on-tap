@@ -63,7 +63,15 @@ pre { margin: 0; max-height: 340px; overflow: auto; font: 12px/1.4 ui-monospace,
 code { font-size: 12px; overflow-wrap: anywhere; }
 dialog.ask { max-width: 420px; background: var(--card); color: var(--ink); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; }
 dialog.ask::backdrop { background: rgba(0,0,0,.5); }
-dialog.ask p { margin: 0 0 14px; }
+dialog.ask p { margin: 0 0 14px; white-space: pre-line; }
+.start { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.start ol { list-style: none; margin: 10px 0; padding: 0; }
+.start ol li { display: flex; gap: 8px; margin: 4px 0; }
+.start ol li.next { color: var(--muted); }
+.start ol li.done .mark { color: var(--on); }
+.start ol li.now .mark, .start .note { color: var(--warn); }
+.start .silent { color: var(--err); }
+.start ul { margin: 0; padding-left: 18px; font-size: 13px; }
 dialog.ask .primary, dialog.ask .danger { border: 0; color: #fff; font-weight: 600; background: var(--on); }
 dialog.ask .danger { background: var(--err); }
 .gpu-row { display: flex; gap: 6px; align-items: stretch; margin-bottom: 12px; }
@@ -109,8 +117,10 @@ button.icon.spin svg { animation: spin .8s linear infinite; }
         <div>
           <div id="detail" class="muted">…</div>
           <div id="offer" class="muted"></div>
+          <div id="fit" style="color:var(--warn)"></div>
         </div>
       </div>
+      <div id="progress" class="start" hidden></div>
       <dl class="kv" style="margin-top:14px" id="instKv"></dl>
     </section>
 
@@ -193,6 +203,7 @@ const $ = (id) => document.getElementById(id);
 const money = (c) => c == null ? "?" : "$" + (c / 100).toFixed(2);
 const gb = (b) => b == null ? "?" : (b / 1e9).toFixed(1) + " GB";
 const dur = (s) => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60); return h ? `${h} h ${m} min` : `${m} min`; };
+const clock = (s) => { s = Math.max(0, Math.round(s || 0)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
 const when = (t) => t ? new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "—";
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 let loggedIn = false;
@@ -242,23 +253,24 @@ function render(s) {
   if (s.login_required) { S = null; return; }
   S = s;
   $("comfyLink").href = s.config.comfy_public_url;
-  $("detail").textContent = s.detail || "";
+  const g = s.progress;
+  $("detail").textContent = g ? `Step ${g.step} of ${g.steps.length}: ${g.name}` : s.detail || "";
+  $("progress").hidden = !g;
+  $("progress").innerHTML = g ? progressHtml(g, s.detail) : "";
   const btn = $("powerBtn");
   const running = p !== "off";
   btn.textContent = p === "error" ? "Retry setup" : running ? "Turn off" : "Turn on";
   btn.className = "big" + (running && p !== "error" ? " off" : "");
-  btn.disabled = p === "stopping" || !s.api_key_present;
   const o = s.offer;
-  $("offer").textContent = !running && o ? `${o.disk_id ? `Will resume from the disk saved ${dayOf(o.saved_at)}:` : "Will rent"} ${o.brand} ${o.name} in ${o.datacenter}: ${o.vram_gib} GB VRAM, ${o.vcpu} vCPU, ${o.ram_gib} GB RAM, ${o.disk_gb} GB disk, ${money(o.cost_per_hour_cents)}/h` :
-    (!running ? (s.gpu_choice === "auto" ? `No ${s.config.gpu_match} is free under ${money(s.config.max_price)}/h. Pick a GPU above.`
-      : s.gpu_choice === "cheapest" ? `No GPU is free under ${money(s.config.max_price)}/h right now.`
-      : s.gpu_choice.startsWith("disk:") ? (diskSoon(s) ? `${s.provider.label} is still saving that disk. It should be back in this list in a minute or two.`
-        : "That saved disk cannot be used right now. Pick a GPU above for a normal start.")
-      : "The chosen GPU is not free right now. Pick another.") : "");
+  btn.disabled = p === "stopping" || !s.api_key_present || (p === "off" && !o);
+  $("offer").textContent = !running && o ? `${o.disk_id ? `Will resume from the disk saved ${dayOf(o.saved_at)}:` : "Will rent"} ${o.brand} ${o.name} in ${o.place}: ${o.vram_gib} GB VRAM, ${o.vcpu} vCPU, ${o.ram_gib} GB RAM, ${o.disk_gb} GB disk, ${money(o.cost_per_hour_cents)}/h` :
+    !running ? whyNoOffer(s) : "";
+  $("fit").textContent = running ? "" : fitText(o, s.need);
+  const wf = p === "off" || p === "on" ? needText(s.need, (o || s.instance)?.cost_per_hour_cents) : "";
   renderGpuSelect(s, running);
   const i = s.instance;
-  kv($("instKv"), i ? [["Instance", `<code>${esc(i.id)}</code>`], ["Type", esc(i.type)], ["Rate", money(i.cost_per_hour_cents) + "/h"],
-    ["Up", dur(i.uptime_s)], ["Cost so far", "≈ " + money(i.cost_so_far_cents)], [`${s.provider.label} status`, esc(i.status || "…")]] : []);
+  kv($("instKv"), [wf ? ["Workflow open in ComfyUI", esc(wf)] : null].concat(i ? [["Instance", `<code>${esc(i.id)}</code>`], ["Type", esc(i.type)], ["Rate", money(i.cost_per_hour_cents) + "/h"],
+    ["Place", esc(i.place)], ["Up", dur(i.uptime_s)], ["Cost so far", "≈ " + money(i.cost_so_far_cents)], [`${s.provider.label} status`, esc(i.status || "…")]] : []));
 
   const b = s.balance, con = $("console");
   $("balTitle").textContent = `${s.provider.label} balance`;
@@ -308,37 +320,89 @@ function render(s) {
   $("others").innerHTML = s.others.length ? s.others.map((x) => `<div>${esc(x.name || x.id)} · ${esc(x.type)} · ${money(x.cost_per_hour_cents)}/h · ${esc(x.status)}</div>`).join("") : "None seen.";
 }
 
+// A start takes minutes and is silent for much of that: show the steps, the time and what to expect, so it does not look stuck.
+function progressHtml(g, detail) {
+  return `<div><b>Starting your GPU</b> · ${clock(g.elapsed_s)} so far</div><div class="muted">${esc(g.expect)}</div>
+    <ol>${g.steps.map((s) => `<li class="${esc(s.state)}"${s.state === "now" ? ' aria-current="step"' : ""}><span class="mark" aria-hidden="true">${{ done: "✓", now: "●", next: "○" }[s.state]}</span>
+      <div>${esc(s.name)}${s.state === "now" ? ` <span class="muted">${clock(g.step_s)}</span>
+        <div class="muted">${esc(g.hint)}${g.setup_bytes >= 1e8 ? ` <b>${gb(g.setup_bytes)}</b> on its disk so far.` : ""}</div>
+        ${g.note ? `<div class="${g.silent ? "silent" : "note"}">${esc(g.note)}</div>` : ""}
+          ${g.switch ? `<button data-switch>Switch to ${esc(g.switch.label)} · ${money(g.switch.cents)}/h</button>` : ""}
+        <div class="muted" style="font-size:12px">${esc(detail)}</div>` : ""}</div></li>`).join("")}</ol>
+    <ul class="muted">${g.tips.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>`;
+}
+
 function failedNote(f) {
   if (!f) return "";
   const n = f.good_needed ?? 0;
   return ` ⚠ failed ${new Date(f.ts * 1000).toLocaleDateString([], { month: "short", day: "numeric" })} · clears after ${n} more good session${n === 1 ? "" : "s"}`;
 }
 function offerLabel(o) {
-  return `${o.brand} · ${o.vram_gib} GB · ${money(o.cost_per_hour_cents)}/h · ${o.datacenter} · ${o.name}${failedNote(o.failed)}`;
+  return `${o.brand} · ${o.vram_gib} GB · ${money(o.cost_per_hour_cents)}/h · ${o.place} · ${o.name}${offerNotes(o)}`;
 }
 // A disk that an earlier worker left on its machine: starting from it skips what is already installed and downloaded.
 const dayOf = (ts) => new Date(ts * 1000).toLocaleDateString([], { month: "short", day: "numeric" });
 function diskLabel(d) {
-  return `Resume: ${d.brand}${d.vram_gib ? ` · ${d.vram_gib} GB · ${money(d.cost_per_hour_cents)}/h` : ""} · saved ${dayOf(d.saved_at)}${d.free ? "" : " (machine busy now)"}`;
+  return `Resume: ${d.brand}${d.vram_gib ? ` · ${d.vram_gib} GB · ${money(d.cost_per_hour_cents)}/h` : ""} · saved ${dayOf(d.saved_at)}`;
 }
-// A chosen disk is not in the list while it is in use, for a moment after that, and when the provider has erased it.
+// What is known about an offer besides its price: how setting up went there, and whether the open workflow suits it.
+function offerNotes(o) {
+  return (o.slow ? " · slow setup last time" : o.ready_min ? ` · ready in ${Math.max(1, Math.round(o.ready_min))} min last time` : "")
+    + ({ tight: " · small for this workflow", no: " · disk too small for this workflow" }[o.fit] || "") + failedNote(o.failed);
+}
+function fitText(o, need) {
+  if (!o || !need) return "";
+  if (o.fit === "no") return `The workflow's models (${gb(need.bytes)}) do not fit on this machine's disk.`;
+  return o.fit === "tight" ? `The workflow's largest model (${gb(need.largest.bytes)}) is bigger than this GPU's memory (${o.vram_gib} GB). It may run slowly or fail.` : "";
+}
+// The models of the workflow that is open in ComfyUI. The time is a guess: 80 MB/s is usual on a fast machine.
+function needText(need, cents) {
+  if (!need) return "";
+  const parts = [], mins = need.bytes / 80e6 / 60, n = need.files.length;
+  if (n) parts.push(`${n} model${n === 1 ? "" : "s"}, ${need.unknown === n ? "size unknown" : gb(need.bytes) + (need.unknown ? ` plus ${need.unknown} of unknown size` : "")}`);
+  if (need.bytes) parts.push(`about ${mins < 1 ? "a minute" : `${Math.round(mins)} min`} to download on a fast machine${cents ? ` (≈ ${money(Math.max(1, mins / 60 * cents))})` : ""}`);
+  if (need.unlinked.length) parts.push(`${need.unlinked.length} without a download link: ${need.unlinked.slice(0, 3).join(", ")}${need.unlinked.length > 3 ? ", …" : ""}`);
+  return parts.join(" · ");
+}
+// Only what can be rented now is in the GPU list. When the saved choice is not, the list shows a prompt instead of quietly
+// showing another GPU, and turning on waits for a new choice.
 const diskSoon = (s) => s.now - (s.last_session?.ended || 0) < 180;
-const missingChoice = (c, s) => (c.startsWith("disk:") ? `Saved disk (${s.phase !== "off" ? "in use" : diskSoon(s) ? "back in a minute or two" : "no longer there"})` : `${c.replace("|", " in ")} (not free now)`);
+const choiceName = (c, s) => (c === "auto" ? s.config.gpu_match : c === "cheapest" ? "cheapest GPU" : c.startsWith("disk:") ? "saved disk" : c.replace("|", " in "));
+function whyNoOffer(s) {
+  const c = s.gpu_choice, cap = money(s.config.max_price);
+  if (s.offers_error) return `Could not load the GPU list: ${s.offers_error}`;
+  if (c.startsWith("disk:")) return diskSoon(s) ? `${s.provider.label} is still saving that disk. It should be back in this list in a minute or two.`
+    : "The saved disk you chose cannot be used right now. Choose a GPU for a normal start.";
+  if (c === "cheapest") return s.offers.some((o) => o.cheap_ok) ? "No free GPU has room on its disk for this workflow's models." : `No GPU is free under ${cap}/h right now.`;
+  if (!s.offers.length) return "No GPU is free right now. Try again later.";
+  if (c === "auto" && s.offers.some((o) => o.auto_ok)) return `No free ${s.config.gpu_match} has room on its disk for this workflow's models.`;
+  return `Your last choice, ${choiceName(c, s)}, is not free${c === "auto" ? ` under ${cap}/h` : ""} right now. Choose another.`;
+}
+function gpuOptions(s, label) {
+  const list = (s.disks || []).filter((d) => d.free).map((d) => [`disk:${d.disk_id}`, diskLabel(d)]);
+  if (s.offers.some((o) => o.cheap_ok && o.fit !== "no")) list.push(["cheapest", "Auto: cheapest available"]);
+  if (s.offers.some((o) => o.auto_ok && o.fit !== "no")) list.push(["auto", `Auto: ${s.config.gpu_match}`]);
+  list.push(...s.offers.map((o) => [`${o.name}|${o.datacenter}`, label(o)]));
+  if (!list.some(([v]) => v === s.gpu_choice)) list.unshift(["", list.length ? "Choose a GPU" : "No GPU available"]);
+  return list;
+}
 let gpuKey = "";
 function renderGpuSelect(s, running) {
   const sel = $("gpuSel");
-  const opts = (s.disks || []).map((d) => [`disk:${d.disk_id}`, diskLabel(d), !d.free]).concat(
-    [["cheapest", "Auto: cheapest available"], ["auto", `Auto: ${s.config.gpu_match}`]],
-    (s.offers || []).map((o) => [`${o.name}|${o.datacenter}`, offerLabel(o)]));
-  if (!opts.some(([v]) => v === s.gpu_choice)) opts.push([s.gpu_choice, missingChoice(s.gpu_choice, s)]);
+  const opts = running ? [[s.gpu_choice, s.gpu_choice.startsWith("disk:") ? "Saved disk (in use)" : { auto: `Auto: ${s.config.gpu_match}`, cheapest: "Auto: cheapest available" }[s.gpu_choice] || choiceName(s.gpu_choice, s)]]
+    : gpuOptions(s, offerLabel);
   const key = JSON.stringify(opts) + s.gpu_choice;
   if (key !== gpuKey && document.activeElement !== sel) {
     gpuKey = key;
-    sel.innerHTML = opts.map(([v, l, off]) => `<option value="${esc(v)}" ${off && v !== s.gpu_choice ? "disabled" : ""}>${esc(l)}</option>`).join("");
-    sel.value = s.gpu_choice;
+    sel.innerHTML = opts.map(([v, l]) => `<option value="${esc(v)}" ${v ? "" : "disabled"}>${esc(l)}</option>`).join("");
+    sel.value = opts.some(([v]) => v === s.gpu_choice) ? s.gpu_choice : "";
   }
   sel.disabled = running;
 }
+$("progress").addEventListener("click", async (e) => {
+  const g = S?.progress?.switch;
+  if (g && e.target.closest("[data-switch]") && await ask(`Switch to ${g.label} at ${money(g.cents)}/h? This ends the current machine. What it has downloaded so far is lost, and the setup starts again on the new one.`, "Switch", true)) post("/api/switch", { choice: g.choice, max_cents: g.cents });
+});
 $("gpuSel").onchange = (e) => post("/api/gpu", { choice: e.target.value });
 async function refresh() {
   try {
@@ -411,8 +475,10 @@ $("powerBtn").onclick = async () => {
   if (!S) return;
   if (S.phase === "off" || S.phase === "error") {
     const o = S.offer;
-    const what = o ? `${o.brand} (${o.vram_gib} GB) at ${money(o.cost_per_hour_cents)}/h` : "the chosen GPU";
-    if (S.phase === "off" && !(await ask(`${o?.disk_id ? "Resume the saved" : "Rent"} ${what}? It bills until it is turned off (idle guard: ${S.idle.minutes} min).`, o?.disk_id ? "Resume it" : "Rent it"))) return;
+    const what = o ? `${o.brand} (${o.vram_gib} GB) in ${o.place} at ${money(o.cost_per_hour_cents)}/h` : "the chosen GPU";
+    const extra = [o?.slow ? "Setting up was slow there last time." : "", fitText(o, S.need)].filter(Boolean).map((x) => "\n\n" + x).join("");
+    if (S.phase === "off" && !(await ask(`${o?.disk_id ? "Resume the saved" : "Rent"} ${what}? It bills until it is turned off (idle guard: ${S.idle.minutes} min).\n\n${o?.disk_id ? "It usually takes a few minutes until it is ready."
+      : "It usually takes 3 to 5 minutes until it is ready, on a slow machine up to half an hour. You can see each step meanwhile."}${extra}`, o?.disk_id ? "Resume it" : "Rent it"))) return;
     post("/api/on", { preload: [...selected] });
   } else if (await ask("Terminate the GPU worker? Your outputs on the server are kept. " + (S.provider.keeps_disks
       ? `${S.provider.label} may keep its disk for a while, so you can resume from it later, but do not count on that.` : "The models on it are erased."), "Terminate", true)) {

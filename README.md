@@ -95,14 +95,54 @@ To choose your own password, put it in that file. It applies at once and logs ev
 ## Use
 
 1. Open ComfyUI at `http://YOUR-SERVER:8188` and load a template or your own workflow.
-2. Click the **power button** in the top bar, log in, pick a GPU and click **Turn on**. The button is amber while the GPU starts
-   and green when it is ready.
+2. Click the **power button** in the top bar, log in, pick a GPU and click **Turn on**. The list has only what can be
+   rented now. The button is amber while the GPU starts and green when it is ready. See [While the GPU starts](#while-the-gpu-starts).
 3. Press **Run**. Missing models that the workflow links to are downloaded first, then it runs.
 4. Results appear in ComfyUI and are saved on the server in `data/output/cloudrift/`.
 5. Click the power button, then **Turn off**. If you forget, the idle guard does it.
 
 The control panel at `http://YOUR-SERVER:8190` also shows the log, costs and alerts, and can preload the models of official
 templates while the GPU starts.
+
+### While the GPU starts
+
+Starting takes **a few minutes, and on a slow machine up to half an hour**. A whole computer is rented, boots, and gets ComfyUI and PyTorch
+installed. The menu, the control panel and `comfy-tap status` show which step it is at and for how long:
+
+| Step | What to expect |
+|---|---|
+| Rent a GPU | Usually seconds |
+| Wait for the machine to boot | Usually a minute or two. If it never answers, it is turned off for you |
+| Install ComfyUI on it | Usually the longest step: several GB. The amount on the machine's disk goes up while it works |
+| Finish downloading models | Only if you chose models to preload |
+| Start ComfyUI and connect | Usually under a minute |
+
+- You can close the page meanwhile. Your server does the work.
+- Wait until it is on before you press Run. Until then, Run uses your server's own processor, which is very slow.
+- The GPU is billed from the moment it is rented, so also during the setup.
+- The machine reports every 10 seconds while it installs. If it goes quiet for more than a minute, the page says so. Only then might it
+  really be stuck.
+
+### Which GPU?
+
+The menu looks at the workflow you have open and shows how big its models are, about how long they take to download, and which models have
+no download link. By default they are downloaded while the GPU is being set up; untick the box if you do not want that.
+
+- A GPU is marked **small for this workflow** if the largest model is bigger than its memory. ComfyUI may still run it, but slowly. It is marked
+  **disk too small** if the models do not fit on its disk. Both are estimates from file sizes.
+- The **Auto** choices prefer a GPU that the workflow fits on and a place where setting up was not slow, and only then the lowest price,
+  always within `MAX_PRICE_PER_HOUR`. The menu and the question before renting show which one it will be.
+
+**Slow places.** Some machines download very slowly, whatever their GPU, and then setting up can take an hour. So a new machine's
+download speed is checked for a few seconds before anything is installed:
+
+- If you chose **Auto**, a crawling machine is ended and one somewhere else is rented instead, once. That one can cost more, within your limit.
+- If you picked the GPU yourself, it is kept. You are told, and get a button to switch to a GPU somewhere else. The same button appears if
+  the downloads slow down later. The other GPU must be free at the price shown before yours is ended.
+- The list shows how it went last time, for example "ready in 3 min last time". `MIN_DOWNLOAD_MBS` and `SLOW_PLACE_DAYS` in `config.env` change
+  the limits.
+
+### Good to know
 
 **Models live on the GPU machine only.** While the GPU is off, ComfyUI therefore shows every model as missing. That is expected. Each
 new machine downloads what it needs again, unless you resume:

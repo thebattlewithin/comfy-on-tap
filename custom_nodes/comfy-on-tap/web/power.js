@@ -12,6 +12,8 @@ let seenAlerts = null;        // alert ids already shown (null until the first s
 let panelUrl = `${location.protocol}//${location.hostname}:8190`;
 let pop = null;
 let dlBox = null;
+let startBox = null;          // the small card that shows a start while the menu is closed
+let startHidden = false;      // the user closed it for this start
 
 const money = (c) => (c == null ? "?" : "$" + (c / 100).toFixed(2));
 const dur = (s) => {
@@ -19,6 +21,7 @@ const dur = (s) => {
   const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60);
   return h ? `${h} h ${m} min` : `${m} min`;
 };
+const clock = (s) => { s = Math.max(0, Math.round(s || 0)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const gb = (b) => (b == null ? "?" : (b / 1e9).toFixed(1) + " GB");
 
@@ -62,19 +65,94 @@ function paint() {
 
 function summaryLine() {
   if (!S) return LABEL;
+  const g = S.progress;
+  if (g) return `GPU worker starting · step ${g.step} of ${g.steps.length}: ${g.name} · ${clock(g.elapsed_s)} so far`;
   const p = { on: "on", off: "off", starting: "starting", stopping: "stopping", error: "setup failed" }[S.phase];
   const bal = money(S.balance?.effective_cents ?? S.balance?.cents);
   return `GPU worker ${p} · balance ${bal}${S.instance ? ` · ${money(S.instance.cost_per_hour_cents)}/h` : ""}`;
 }
 
+// A start takes minutes and is silent for much of that: show the steps, the time and what to expect, so it does not look stuck.
+function progressHtml(g) {
+  return `<div class="ontap-start">
+      <div><b>Starting your GPU</b> · ${clock(g.elapsed_s)} so far</div>
+      <div class="dim">${esc(g.expect)}</div>
+      <ol>${g.steps.map((s) => `<li class="${esc(s.state)}"${s.state === "now" ? ' aria-current="step"' : ""}><span class="mark" aria-hidden="true">${{ done: "✓", now: "●", next: "○" }[s.state]}</span>
+        <div>${esc(s.name)}${s.state === "now" ? ` <span class="dim">${clock(g.step_s)}</span>
+          <div class="dim">${esc(g.hint)}${g.setup_bytes >= 1e8 ? ` <b>${gb(g.setup_bytes)}</b> on its disk so far.` : ""}</div>
+          ${g.note ? `<div class="${g.silent ? "ontap-warn" : "note"}">${esc(g.note)}</div>` : ""}
+          ${g.switch ? `<button data-switch>Switch to ${esc(g.switch.label)} · ${money(g.switch.cents)}/h</button>` : ""}` : ""}</div></li>`).join("")}</ol>
+      <ul class="dim">${g.tips.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>
+    </div>`;
+}
+
+// The menu closes at the first click elsewhere, so keep a small card on screen until the GPU is ready.
+function renderStartBox() {
+  const g = S && !S.login_required ? S.progress : null;
+  if (!g) startHidden = false;
+  if (!g || pop || startHidden) {
+    startBox?.remove();
+    startBox = null;
+    return;
+  }
+  if (!startBox) {
+    startBox = document.createElement("div");
+    startBox.className = "ontap-dl ontap-startbox";
+    startBox.innerHTML = `<button class="open"></button><button class="close" aria-label="Hide" title="Hide">×</button>`;
+    startBox.querySelector(".open").onclick = () => { if (!pop) togglePopover(); };
+    startBox.querySelector(".close").onclick = () => { startHidden = true; renderStartBox(); };
+    document.body.appendChild(startBox);
+  }
+  startBox.querySelector(".open").innerHTML = `<b>Starting your GPU</b> · ${clock(g.elapsed_s)}<br>Step ${g.step} of ${g.steps.length}: ${esc(g.name)}
+    ${g.note ? `<br>${esc(g.note)}` : ""}<br><small>${esc(g.expect)} Click for details.</small>`;
+}
+
 // A disk that an earlier worker left on its machine: starting from it skips what is already installed and downloaded.
 const dayOf = (ts) => new Date(ts * 1000).toLocaleDateString([], { month: "short", day: "numeric" });
 function diskLabel(d) {
-  return `Resume: ${d.brand}${d.vram_gib ? ` · ${d.vram_gib} GB · ${money(d.cost_per_hour_cents)}/h` : ""} · saved ${dayOf(d.saved_at)}${d.free ? "" : " (machine busy now)"}`;
+  return `Resume: ${d.brand}${d.vram_gib ? ` · ${d.vram_gib} GB · ${money(d.cost_per_hour_cents)}/h` : ""} · saved ${dayOf(d.saved_at)}`;
 }
-// A chosen disk is not in the list while it is in use, for a moment after that, and when the provider has erased it.
+// What is known about an offer besides its price: how setting up went there, and whether the open workflow suits it.
+function offerNotes(o) {
+  return (o.slow ? " · slow setup last time" : o.ready_min ? ` · ready in ${Math.max(1, Math.round(o.ready_min))} min last time` : "")
+    + ({ tight: " · small for this workflow", no: " · disk too small for this workflow" }[o.fit] || "") + failedNote(o.failed);
+}
+function fitText(o, need) {
+  if (!o || !need) return "";
+  if (o.fit === "no") return `The workflow's models (${gb(need.bytes)}) do not fit on this machine's disk.`;
+  return o.fit === "tight" ? `The workflow's largest model (${gb(need.largest.bytes)}) is bigger than this GPU's memory (${o.vram_gib} GB). It may run slowly or fail.` : "";
+}
+// The models of the workflow that is open in ComfyUI. The time is a guess: 80 MB/s is usual on a fast machine.
+function needText(need, cents) {
+  if (!need) return "";
+  const parts = [], mins = need.bytes / 80e6 / 60, n = need.files.length;
+  if (n) parts.push(`${n} model${n === 1 ? "" : "s"}, ${need.unknown === n ? "size unknown" : gb(need.bytes) + (need.unknown ? ` plus ${need.unknown} of unknown size` : "")}`);
+  if (need.bytes) parts.push(`about ${mins < 1 ? "a minute" : `${Math.round(mins)} min`} to download on a fast machine${cents ? ` (≈ ${money(Math.max(1, mins / 60 * cents))})` : ""}`);
+  if (need.unlinked.length) parts.push(`${need.unlinked.length} without a download link: ${need.unlinked.slice(0, 3).join(", ")}${need.unlinked.length > 3 ? ", …" : ""}`);
+  return parts.join(" · ");
+}
+// Only what can be rented now is in the GPU list. When the saved choice is not, the list shows a prompt instead of quietly
+// showing another GPU, and turning on waits for a new choice.
 const diskSoon = (s) => s.now - (s.last_session?.ended || 0) < 180;
-const missingChoice = (c, s) => (c.startsWith("disk:") ? `Saved disk (${s.phase !== "off" ? "in use" : diskSoon(s) ? "back in a minute or two" : "no longer there"})` : `${c.replace("|", " in ")} (not free now)`);
+const choiceName = (c, s) => (c === "auto" ? s.config.gpu_match : c === "cheapest" ? "cheapest GPU" : c.startsWith("disk:") ? "saved disk" : c.replace("|", " in "));
+function whyNoOffer(s) {
+  const c = s.gpu_choice, cap = money(s.config.max_price);
+  if (s.offers_error) return `Could not load the GPU list: ${s.offers_error}`;
+  if (c.startsWith("disk:")) return diskSoon(s) ? `${s.provider.label} is still saving that disk. It should be back in this list in a minute or two.`
+    : "The saved disk you chose cannot be used right now. Choose a GPU for a normal start.";
+  if (c === "cheapest") return s.offers.some((o) => o.cheap_ok) ? "No free GPU has room on its disk for this workflow's models." : `No GPU is free under ${cap}/h right now.`;
+  if (!s.offers.length) return "No GPU is free right now. Try again later.";
+  if (c === "auto" && s.offers.some((o) => o.auto_ok)) return `No free ${s.config.gpu_match} has room on its disk for this workflow's models.`;
+  return `Your last choice, ${choiceName(c, s)}, is not free${c === "auto" ? ` under ${cap}/h` : ""} right now. Choose another.`;
+}
+function gpuOptions(s, label) {
+  const list = (s.disks || []).filter((d) => d.free).map((d) => [`disk:${d.disk_id}`, diskLabel(d)]);
+  if (s.offers.some((o) => o.cheap_ok && o.fit !== "no")) list.push(["cheapest", "Auto: cheapest available"]);
+  if (s.offers.some((o) => o.auto_ok && o.fit !== "no")) list.push(["auto", `Auto: ${s.config.gpu_match}`]);
+  list.push(...s.offers.map((o) => [`${o.name}|${o.datacenter}`, label(o)]));
+  if (!list.some(([v]) => v === s.gpu_choice)) list.unshift(["", list.length ? "Choose a GPU" : "No GPU available"]);
+  return list;
+}
 
 function render() {
   if (!pop || !S || listInUse()) return;
@@ -84,7 +162,7 @@ function render() {
   const rows = [];
   const state = { on: "On", off: "Off", starting: "Starting", stopping: "Stopping", error: "Setup failed" }[p] || p;
   const detail = S.detail || "";
-  rows.push(["State", `<b>${esc(state)}</b> ${esc(detail.startsWith(state) ? detail.slice(state.length).trim() : detail)}`]);
+  if (!S.progress) rows.push(["State", `<b>${esc(state)}</b> ${esc(detail.startsWith(state) ? detail.slice(state.length).trim() : detail)}`]);
   if (i) {
     rows.push(["Worker", `${esc(i.type)} · ${money(i.cost_per_hour_cents)}/h`]);
     rows.push(["Up", `${dur(i.uptime_s)} · ≈ ${money(i.cost_so_far_cents)}`]);
@@ -98,44 +176,67 @@ function render() {
   }
   const dls = (S.downloads || []).filter((d) => d.state === "running" || d.state === "queued");
   for (const d of dls) rows.push(["Download", `${d.done_files}/${d.items.length} files · ${gb(d.bytes_done)} of ${gb(d.bytes_total)}`]);
+  const wf = measuring ? "checking the models…" : needText(S.need, p === "off" ? S.offer?.cost_per_hour_cents : S.instance?.cost_per_hour_cents);
+  if (wf && (p === "off" || p === "on")) rows.push(["This workflow", esc(wf)]);
+  if (p === "on" && S.need?.largest && w?.vram_total && S.need.largest.bytes > 0.95 * w.vram_total) {
+    rows.push(["", `<span class="ontap-note">Its largest model (${gb(S.need.largest.bytes)}) is bigger than this GPU's memory. It may run slowly or fail.</span>`]);
+  }
   const lowBlock = b.effective_cents != null && b.effective_cents < b.floor_cents;
   let gpuSel = "";
   if (p === "off") {
-    const match = S.config?.gpu_match || "RTX PRO 6000";
-    const opts = (S.disks || []).map((d) => [`disk:${d.disk_id}`, diskLabel(d), !d.free]).concat(
-      [["cheapest", "Auto: cheapest available"], ["auto", `Auto: ${match}`]], (S.offers || []).map((o) => [
-      `${o.name}|${o.datacenter}`,
-      `${o.brand} · ${o.vram_gib} GB · ${money(o.cost_per_hour_cents)}/h · ${o.datacenter}${failedNote(o.failed)}`]));
-    if (!opts.some(([v]) => v === S.gpu_choice)) opts.push([S.gpu_choice, missingChoice(S.gpu_choice, S)]);
-    const cap = money(S.config?.max_price);
+    const opts = gpuOptions(S, (o) => `${o.brand} · ${o.vram_gib} GB · ${money(o.cost_per_hour_cents)}/h · ${o.place}${offerNotes(o)}`);
     gpuSel = `<div class="ontap-gpu-row">
         <button class="ontap-refresh${refreshingOffers ? " spin" : ""}" title="Refresh the GPU list" aria-label="Refresh the GPU list" ${refreshingOffers ? "disabled" : ""}>${REFRESH_SVG}</button>
-        <select class="ontap-gpu">${opts.map(([v, l, off]) => `<option value="${esc(v)}" ${v === S.gpu_choice ? "selected" : off ? "disabled" : ""}>${esc(l)}</option>`).join("")}</select>
+        <select class="ontap-gpu" aria-label="GPU">${opts.map(([v, l]) => `<option value="${esc(v)}" ${v === S.gpu_choice ? "selected" : v ? "" : "selected disabled"}>${esc(l)}</option>`).join("")}</select>
       </div>
-      ${S.offer ? "" : `<div class="ontap-warn">${S.gpu_choice === "auto" ? `No ${esc(match)} is free under ${cap}/h right now: pick a GPU.`
-        : S.gpu_choice === "cheapest" ? `No GPU is free under ${cap}/h right now.`
-        : S.gpu_choice.startsWith("disk:") ? (diskSoon(S) ? `${esc(S.provider.label)} is still saving that disk. It should be back in this list in a minute or two.`
-        : "That saved disk cannot be used right now: pick a GPU for a normal start.") : "The chosen GPU is not free right now."}</div>`}`;
+      ${S.offer ? (fitText(S.offer, S.need) ? `<div class="ontap-note">${esc(fitText(S.offer, S.need))}</div>` : "") : `<div class="ontap-warn">${esc(whyNoOffer(S))}</div>`}
+      ${S.need?.files.length ? `<label class="ontap-with"><input type="checkbox" ${withModels ? "checked" : ""}> Download this workflow's models during the setup</label>` : ""}`;
   }
   pop.innerHTML = `
+    ${S.progress ? progressHtml(S.progress) : ""}
     <div class="ontap-rows">${rows.map(([k, v]) => `<div class="k">${esc(k)}</div><div>${v}</div>`).join("")}</div>
     ${gpuSel}
     ${!S.api_key_present ? `<div class="ontap-warn">No ${esc(S.provider.label)} API key on the server yet (see README).</div>` : ""}
     ${lowBlock ? `<div class="ontap-warn">Balance below ${money(b.floor_cents)}: top up or lower the cutoff to turn the GPU on.</div>` : ""}
     <div class="ontap-btns">
-      ${p === "off" ? `<button data-a="on" class="primary" ${lowBlock || !S.api_key_present ? "disabled" : ""}>Turn on</button>` : ""}
+      ${p === "off" ? `<button data-a="on" class="primary" ${lowBlock || !S.api_key_present || !S.offer ? "disabled" : ""}>Turn on</button>` : ""}
       ${p === "error" ? `<button data-a="on" class="primary">Retry setup</button>` : ""}
       ${on ? `<button data-a="off" class="danger">Turn off</button>` : ""}
       ${p === "on" ? `<button data-a="hold">Hold 1 h</button><button data-a="models">Get this workflow's models</button>` : ""}
       <a href="${esc(panelUrl)}" target="_blank" rel="noopener">Control panel ↗</a>
     </div>`;
   pop.querySelectorAll("button[data-a]").forEach((el) => (el.onclick = () => act(el.dataset.a)));
+  const sw = pop.querySelector("[data-switch]");
+  if (sw) sw.onclick = () => switchGpu(S.progress.switch);
+  const cb = pop.querySelector(".ontap-with input");
+  if (cb) cb.onchange = () => (withModels = cb.checked);
   const sel = pop.querySelector(".ontap-gpu");
   if (sel) {
     sel.onchange = async () => { sel.blur(); await call("gpu", { choice: sel.value }); };
   }
   const rb = pop.querySelector(".ontap-refresh");
   if (rb) rb.onclick = refreshOffers;
+}
+
+// How big are the models of the workflow that is open? Asked when the menu opens, so that the Auto choices can take it into account.
+let withModels = true, measuring = false;
+async function measureWorkflow() {
+  if (measuring || !S || S.login_required) return;
+  measuring = true;
+  render();
+  try {
+    const { workflow } = await app.graphToPrompt();
+    await api.fetchApi("/ontap/workflow", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ workflow }) });
+  } catch (e) {
+    console.warn("[comfy-on-tap] could not read the workflow's models", e);
+  } finally {
+    measuring = false;
+    poll();
+  }
+}
+
+async function switchGpu(g) {
+  if (await ask(`Switch to ${g.label} at ${money(g.cents)}/h? This ends the current machine. What it has downloaded so far is lost, and the setup starts again on the new one.`, "Switch", true)) await call("switch", { choice: g.choice, max_cents: g.cents });
 }
 
 // ComfyUI has no login of its own, so the parts that cost money ask for the control panel password.
@@ -155,6 +256,7 @@ function renderLogin() {
   form.onsubmit = async (e) => {
     e.preventDefault();
     await call("login", { password: input.value });
+    poll().then(measureWorkflow);
     input.value = "";
   };
 }
@@ -232,12 +334,19 @@ function ask(text, okLabel, danger, dollars) {
   });
 }
 
+let lastModels = [];           // for "Retry setup"
+const START_TIME = (o) => (o?.disk_id ? "It usually takes a few minutes until it is ready." :
+  "It usually takes 3 to 5 minutes until it is ready, on a slow machine up to half an hour. You can see each step meanwhile.");
+
 async function act(a) {
   if (a === "on") {
     const o = S?.offer;
-    const what = o ? `${o.brand} (${o.vram_gib} GB) in ${o.datacenter} at ${money(o.cost_per_hour_cents)}/h` : "the chosen GPU";
-    if (S.phase === "off" && !(await ask(`${o?.disk_id ? "Resume the saved" : "Rent"} ${what}? It bills until it is turned off; the idle guard turns it off after ${S.idle.minutes} min without work.`, o?.disk_id ? "Resume it" : "Rent it"))) return;
-    await call("on", {});
+    const what = o ? `${o.brand} (${o.vram_gib} GB) in ${o.place} at ${money(o.cost_per_hour_cents)}/h` : "the chosen GPU";
+    const models = withModels && S.need?.files.length ? S.need.files.map(({ directory, name, url }) => ({ directory, name, url })) : [];
+    const notes = [START_TIME(o), o?.slow ? "Setting up was slow there last time." : "", fitText(o, S.need), models.length ? `This workflow's models (${gb(S.need.bytes)}) are downloaded too.` : ""].filter(Boolean).join("\n\n");
+    if (S.phase === "off" && !(await ask(`${o?.disk_id ? "Resume the saved" : "Rent"} ${what}? It bills until it is turned off; the idle guard turns it off after ${S.idle.minutes} min without work.\n\n${notes}`, o?.disk_id ? "Resume it" : "Rent it"))) return;
+    if (S.phase === "off") lastModels = models;
+    await call("on", { models: lastModels });
   } else if (a === "off") {
     if (!(await ask("Terminate the GPU worker? Your outputs on the server are kept. " + (S.provider.keeps_disks
       ? `${S.provider.label} may keep its disk for a while, so you can resume from it later, but do not count on that.` : "The models on it are erased."), "Terminate", true))) return;
@@ -275,14 +384,16 @@ function togglePopover() {
   if (pop) {
     pop.remove();
     pop = null;
+    renderStartBox();
     return;
   }
   pop = document.createElement("div");
   pop.className = "ontap-pop";
   document.body.appendChild(pop);
+  renderStartBox();
   render();
   place();
-  poll();
+  poll().then(measureWorkflow);
   setTimeout(() => document.addEventListener("pointerdown", outside, { capture: true }), 0);
 }
 
@@ -291,6 +402,7 @@ function outside(e) {
     pop.remove();
     pop = null;
     document.removeEventListener("pointerdown", outside, { capture: true });
+    renderStartBox();
   }
 }
 
@@ -345,6 +457,7 @@ async function poll() {
       }
       paint();
       render();
+      renderStartBox();
     }
   } catch {}
   const fast = pop || (S && (S.phase === "starting" || S.phase === "stopping"));
@@ -377,7 +490,7 @@ style.textContent = `
 .ontap-ask { max-width: 380px; margin: auto; background: var(--comfy-menu-bg, #202020); color: var(--fg-color, #ddd);
   border: 1px solid var(--border-color, #444); border-radius: 10px; padding: 16px 18px; font-size: 14px; line-height: 1.5; }
 .ontap-ask::backdrop { background: rgba(0,0,0,.5); }
-.ontap-ask p { margin: 0; }
+.ontap-ask p { margin: 0; white-space: pre-line; }
 .ontap-ask label { display: block; margin-bottom: 10px; }
 .ontap-ask input { width: 90px; font: inherit; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border-color, #555);
   background: var(--comfy-input-bg, #333); color: inherit; }
@@ -406,7 +519,22 @@ style.textContent = `
   color: var(--fg-color, #ddd); border: 1px solid var(--border-color, #444); border-radius: 8px; padding: 10px 12px; font-size: 12px; }
 .ontap-dl .bar { height: 6px; background: rgba(127,127,127,.3); border-radius: 3px; margin: 6px 0; overflow: hidden; }
 .ontap-dl .bar div { height: 100%; background: #58a6ff; }
-.ontap-dl small { opacity: .7; overflow-wrap: anywhere; }`;
+.ontap-dl small { opacity: .7; overflow-wrap: anywhere; }
+.ontap-start { margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--border-color, #444); }
+.ontap-start .dim { opacity: .75; }
+.ontap-start ol { list-style: none; margin: 10px 0; padding: 0; }
+.ontap-start ol li { display: flex; gap: 8px; margin: 3px 0; }
+.ontap-start ol li.next { opacity: .55; }
+.ontap-start ol li.done .mark { color: #3fb950; }
+.ontap-start ol li.now .mark, .ontap-start .note { color: #d29922; }
+.ontap-start ul { margin: 0; padding-left: 18px; font-size: 12px; }
+.ontap-start button { font: inherit; margin: 6px 0; padding: 4px 10px; border-radius: 6px; border: 1px solid #d29922; background: none; color: inherit; cursor: pointer; }
+.ontap-note { color: #d29922; margin-top: 6px; }
+.ontap-with { display: flex; gap: 6px; align-items: center; margin-top: 8px; cursor: pointer; }
+.ontap-startbox { display: flex; align-items: flex-start; gap: 6px; border-left: 3px solid #d29922; box-sizing: border-box; max-width: calc(100vw - 32px); }
+.ontap-startbox button { font: inherit; line-height: 1.45; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }
+.ontap-startbox .open { flex: 1; min-width: 0; }
+.ontap-startbox .close { font-size: 16px; line-height: 1; padding: 0 4px; opacity: .7; }`;
 document.head.appendChild(style);
 
 app.registerExtension({
