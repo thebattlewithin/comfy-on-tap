@@ -52,7 +52,7 @@ echo
 echo "ComfyUI:        $(sed -n 's/^COMFY_PUBLIC_URL=//p' config.env)"
 echo "Control panel:  $(sed -n 's/^CONTROLLER_PUBLIC_URL=//p' config.env)"
 if [ "$(cat "$pw" 2>/dev/null)" = Gustaf ]; then
-  echo "Password:       Gustaf   (only for the first login: open the control panel now and choose your own)"
+  echo "Password:       see README.md, under Install. Open the control panel now and choose your own."
 else
   echo "Password:       in $pw"
 fi

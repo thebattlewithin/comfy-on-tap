@@ -2572,7 +2572,7 @@ def main():
         f"cutoff {money(floor_cents())}, warn {money(warn_cents())}, idle {C['idle_minutes']:g} min")
     if not PROVIDER.key_present():
         log("no API key yet: add it under Settings in the control panel")
-    log(f"log in to the control panel with the password {FIRST_PASSWORD} and choose your own" if first_password()
+    log("no password chosen yet: open the control panel and log in with the one in the README, under Install" if first_password()
         else "the control panel password is in the data folder: controller/secrets/panel_password")
     threading.Thread(target=guard_loop, daemon=True, name="guard").start()
     threading.Thread(target=download_loop, daemon=True, name="downloads").start()
