@@ -986,7 +986,7 @@ class Login(WebBase):
         self.assertEqual(self.call("GET", "/api/status")[1]["first_password"], True)
         self.assertEqual(ctl.PASSWORD_FILE.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.call("POST", "/api/login", {"password": "wrong"})[0], 403)
-        code, _, cookie = self.call("POST", "/api/login", {"password": "Gustaf"})
+        code, _, cookie = self.call("POST", "/api/login", {"password": "Gustav"})
         self.assertEqual(code, 200)
         me = {"Cookie": cookie.split(";")[0]}
         st = self.call("GET", "/api/status", **me)[1]
@@ -997,14 +997,26 @@ class Login(WebBase):
         for path in ("/api/on", "/api/off", "/api/settings/key", "/api/settings/limits", "/api/floor", "/api/models/ensure"):
             code, j, _ = self.call("POST", path, {"id": "provider", "key": "new-key-1234"}, **me)
             self.assertEqual((code, "choose your own" in j["message"]), (401, True), path)
-        for bad in ("Gustaf", "gustaf", "gustaf1234", "short"):
-            self.assertEqual(self.call("POST", "/api/settings/password", {"current": "Gustaf", "new": bad}, **me)[0], 400, bad)
-        self.assertEqual(self.call("POST", "/api/settings/password", {"current": "Gustaf", "new": "my own password"})[0], 401)
-        code, _, cookie = self.call("POST", "/api/settings/password", {"current": "Gustaf", "new": "my own password"}, **me)
+        for bad in ("Gustav", "gustav", "gustav1234", "my-gustaf-99", "short"):
+            self.assertEqual(self.call("POST", "/api/settings/password", {"current": "Gustav", "new": bad}, **me)[0], 400, bad)
+        self.assertEqual(self.call("POST", "/api/settings/password", {"current": "Gustav", "new": "my own password"})[0], 401)
+        code, _, cookie = self.call("POST", "/api/settings/password", {"current": "Gustav", "new": "my own password"}, **me)
         self.assertEqual(code, 200)
         self.assertEqual(self.call("GET", "/api/settings", Cookie=cookie.split(";")[0])[0], 200)
-        self.assertEqual(self.call("POST", "/api/login", {"password": "Gustaf"})[0], 403)
+        self.assertEqual(self.call("POST", "/api/login", {"password": "Gustav"})[0], 403)
         self.assertFalse(self.call("GET", "/api/status")[1]["first_password"])
+
+    def test_the_first_spelling_still_asks_for_an_own_password(self):
+        ctl.PASSWORD_FILE.write_text("Gustaf\n")                   # installed in the few hours it was spelled like this
+        self.assertTrue(self.call("GET", "/api/status")[1]["first_password"])
+        for typed in ("Gustav", "gustaf", " GUSTAV "):
+            code, _, cookie = self.call("POST", "/api/login", {"password": typed})
+            self.assertEqual(code, 200, typed)
+        me = {"Cookie": cookie.split(";")[0]}
+        self.assertEqual(self.call("POST", "/api/on", **me)[0], 401)
+        self.assertEqual(self.call("POST", "/api/settings/password", {"current": "Gustav", "new": "my own password"}, **me)[0], 200)
+        for typed in ("Gustav", "Gustaf"):
+            self.assertEqual(self.call("POST", "/api/login", {"password": typed})[0], 403)
 
     def test_generated_password_when_there_is_a_key_already(self):
         ctl.PASSWORD_FILE.unlink()

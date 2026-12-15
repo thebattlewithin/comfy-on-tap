@@ -90,7 +90,7 @@ GPU and $6 for an RTX PRO 6000.
 
 Then **open the control panel right away**:
 
-1. Log in with the password **Gustaf**. It only works for this first login.
+1. Log in with the password **Gustav**. It only works for this first login.
 2. Choose your own password. Until you do, nothing else opens, for anybody.
 3. Add your CloudRift API key. The page explains where to get one, checks it and saves it.
 

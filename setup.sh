@@ -71,11 +71,10 @@ for _ in $(seq 30); do [ -s "$pw" ] && break; sleep 1; done
 echo
 echo "ComfyUI:        $(sed -n 's/^COMFY_PUBLIC_URL=//p' config.env)"
 echo "Control panel:  $(sed -n 's/^CONTROLLER_PUBLIC_URL=//p' config.env)"
-if [ "$(cat "$pw" 2>/dev/null)" = Gustaf ]; then
-  echo "Password:       see https://github.com/thebattlewithin/comfy-on-tap#install. Open the control panel now and choose your own."
-else
-  echo "Password:       in $pw"
-fi
+case "$(cat "$pw" 2>/dev/null)" in
+  Gustav|Gustaf) echo "Password:       see https://github.com/thebattlewithin/comfy-on-tap#install. Open the control panel now and choose your own." ;;
+  *) echo "Password:       in $pw" ;;
+esac
 if [ -z "$running" ]; then
   echo
   echo "ComfyUI still needs a few minutes for its first start, and its page does not open until then."

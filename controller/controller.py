@@ -2281,7 +2281,7 @@ def change_password(current, new):
         return False, "The current password is wrong."
     if not isinstance(new, str) or not MIN_PASSWORD <= len(new) <= 200 or new != new.strip() or not new.isprintable():
         return False, f"The new password needs at least {MIN_PASSWORD} characters, and no space at the start or end."
-    if FIRST_PASSWORD.lower() in new.lower():
+    if any(x in new.lower() for x in FIRST_SPELLINGS):
         return False, f"Choose one without \"{FIRST_PASSWORD}\" in it: everybody knows that one."
     save_secret(PASSWORD_FILE.name, new)
     log("the control panel password was changed; everybody else is logged out")
@@ -2318,7 +2318,8 @@ def _secret_file(path, make):
 
 
 # What a new installation starts with. Everybody can read it here, so it opens nothing but the page to choose your own.
-FIRST_PASSWORD = "Gustaf"
+FIRST_PASSWORD = "Gustav"
+FIRST_SPELLINGS = ("gustav", "gustaf")          # it was "Gustaf" for a few hours on 2026-12-15
 
 
 def panel_password():
@@ -2328,7 +2329,7 @@ def panel_password():
 
 
 def first_password():
-    return panel_password().lower() == FIRST_PASSWORD.lower()
+    return panel_password().lower() in FIRST_SPELLINGS
 
 
 def bridge_token():
@@ -2359,7 +2360,7 @@ def session_ok(value):
 def check_password(given):
     """One try at a time, and a wrong one costs a second, so guessing over the network is slow."""
     with _login_lock:
-        if _same(str(given or ""), panel_password()):
+        if _same(str(given or ""), panel_password()) or (first_password() and str(given or "").strip().lower() in FIRST_SPELLINGS):
             return True
         time.sleep(1)
         return False

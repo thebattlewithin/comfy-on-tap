@@ -705,7 +705,7 @@ $("choose").onsubmit = async (e) => {
   e.preventDefault();
   const a = $("chNew"), b = $("chAgain"), said = e.target.querySelector(".said");
   if (a.value !== b.value) { said.className = "said bad"; said.textContent = "The two are not the same."; return; }
-  if (await saveSetting(e.target, "/api/settings/password", { current: "Gustaf", new: a.value })) a.value = b.value = "";
+  if (await saveSetting(e.target, "/api/settings/password", { current: "Gustav", new: a.value })) a.value = b.value = "";
 };
 $("settingsBtn").onclick = () => (location.hash = inSettings() ? "" : "#settings");
 $("plain").hidden = location.protocol === "https:" || ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
