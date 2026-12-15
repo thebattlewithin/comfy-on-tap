@@ -83,7 +83,7 @@ outside that folder. You can [read the script](install.sh) first.
 |---|---|
 | Linux at home | The best place: it is always on. Intel, AMD and ARM processors; tested on Debian and Ubuntu |
 | VPS | Choose "only this computer". The installer then shows the line that opens the pages on your own computer, safely through SSH |
-| Mac | **While the Mac sleeps, nothing can turn your GPU off, and it keeps costing money.** Turn it off before you close the lid. Installing, updating and restarting are tested on an Apple Silicon Mac with 8 GB and Docker Desktop's normal settings |
+| Mac | **While the Mac sleeps, nothing can turn your GPU off, and it keeps costing money.** Turn it off before you close the lid. Installing, updating and renting a GPU are tested on an Apple Silicon Mac with 8 GB and Docker Desktop's normal settings |
 
 You also need a [CloudRift](https://www.cloudrift.ai) account with some balance: with the default settings, about $5.10 to start the cheapest
 GPU and $6 for an RTX PRO 6000.
