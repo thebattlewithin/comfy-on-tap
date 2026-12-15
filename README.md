@@ -81,7 +81,7 @@ outside that folder. You can [read the script](install.sh) first.
 
 | Where | Good to know |
 |---|---|
-| Linux at home | The best place: it is always on. Intel, AMD and ARM processors; tested on Debian |
+| Linux at home | The best place: it is always on. Intel, AMD and ARM processors; tested on Debian and Ubuntu |
 | VPS | Choose "only this computer". The installer then shows the line that opens the pages on your own computer, safely through SSH |
 | Mac | **While the Mac sleeps, nothing can turn your GPU off, and it keeps costing money.** Turn it off before you close the lid. Give Docker at least 4 GB of memory |
 
