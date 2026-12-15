@@ -32,6 +32,8 @@ jobs:
           sudo rm -rf /var/lib/docker /var/lib/containerd /etc/docker
           sudo rm -f "$(command -v docker || echo /nonexistent)"
           hash -r; ! command -v docker
+          # GitHub's machines come with Microsoft's package source; when that has a bad day, it would fail this test.
+          sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f
       - name: Install, answering as a person would
         run: |
           git archive --prefix=comfy-on-tap-main/ -o "$RUNNER_TEMP/code.tar.gz" HEAD
@@ -40,7 +42,8 @@ jobs:
           EOF
           run="env COMFY_ON_TAP_TARBALL=file://$RUNNER_TEMP/code.tar.gz bash $RUNNER_TEMP/go.sh"
           [ "${{ matrix.user }}" = normal ] || run="sudo -H $run"
-          printf 'y\ny\n1\n' | script -qefc "$run" /dev/null
+          printf 'y\ny\n1\n' | script -qefc "$run" install.log || {
+            echo "::error::$(tr -d '\r' < install.log | tail -15 | cut -c1-200 | sed ':a;N;$!ba;s/\n/%0A/g')"; exit 1; }
       - name: Does it answer, and only on this machine?
         run: |
           home=$([ "${{ matrix.user }}" = normal ] && echo "$HOME" || echo /root)

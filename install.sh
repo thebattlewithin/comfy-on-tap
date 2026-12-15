@@ -58,7 +58,14 @@ docker_on_linux() {
     echo "That adds Docker's package source to this computer and needs administrator rights."
     yes_no "Install Docker?" || die "install Docker first (https://docs.docker.com/engine/install/), then run this again."
     curl -fsSL https://get.docker.com -o "$tmp/get-docker.sh" || die "could not download Docker's script. Is there an internet connection?"
-    as_root sh "$tmp/get-docker.sh" || die "Docker's script did not finish. See above, or install it by hand: https://docs.docker.com/engine/install/"
+    if ! as_root sh "$tmp/get-docker.sh"; then
+      echo; echo "That did not work. Trying once more in 20 seconds, in case it was a passing problem."
+      sleep 20
+      as_root sh "$tmp/get-docker.sh" || die "Docker's script did not finish. The reason is above.
+  If it says \"Failed to fetch\" or \"is no longer signed\", it names a package source on this computer that does not work right
+  now, often one that another program added. Try again later, or switch that source off.
+  You can also install Docker by hand: https://docs.docker.com/engine/install/"
+    fi
   fi
   docker info >/dev/null 2>&1 && return
   if ! as_root docker info >/dev/null 2>&1; then
