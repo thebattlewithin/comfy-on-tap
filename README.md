@@ -2,6 +2,8 @@
 
 **ComfyUI that is always on, with a GPU you rent only when you need it.**
 
+Website: [comfyontap.com](https://comfyontap.com)
+
 ComfyUI runs all the time on a small home server without a GPU. You build and save workflows there whenever you like. When you
 want to generate, you press a power button in ComfyUI. comfy-on-tap rents a GPU on [CloudRift](https://www.cloudrift.ai), sets it
 up and connects it, and **Run** then works on that GPU. Results are saved on your server. When you stop working, the GPU is
