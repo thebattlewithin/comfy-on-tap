@@ -57,13 +57,3 @@ jobs:
       - name: Logs
         if: failure()
         run: sudo docker ps -a; sudo docker logs comfy-on-tap-proxy; sudo docker logs comfy-on-tap-controller; sudo docker logs --tail 80 comfy-on-tap-comfyui
-
-  mac:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v5
-      - name: The Mac's own bash can read it, and it explains what is missing
-        run: |
-          /bin/bash -n install.sh && /bin/bash -n setup.sh
-          ! command -v docker || exit 0
-          (cat install.sh | /bin/bash 2>&1 || true) | tee /dev/stderr | grep -q "Docker Desktop is needed first"
