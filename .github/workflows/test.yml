@@ -1,0 +1,63 @@
+# Runs the tests, and the installer on clean machines from which Docker was removed first. Nothing is rented.
+name: Test
+on:
+  push: {branches: [main]}
+  pull_request:
+  workflow_dispatch:
+permissions: {contents: read}
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 -m unittest discover tests
+
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, user: normal}
+          - {os: ubuntu-24.04-arm, user: normal}
+          - {os: ubuntu-22.04, user: root}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - name: Remove Docker
+        run: |
+          sudo systemctl stop docker.socket docker containerd || true
+          sudo apt-get purge -yq $(dpkg-query -W -f '${Package}\n' | grep -E '^(docker|moby|containerd)') || true
+          sudo rm -rf /var/lib/docker /var/lib/containerd /etc/docker
+          sudo rm -f "$(command -v docker || echo /nonexistent)"
+          hash -r; ! command -v docker
+      - name: Install, answering as a person would
+        run: |
+          git archive --prefix=comfy-on-tap-main/ -o "$RUNNER_TEMP/code.tar.gz" HEAD
+          cat > "$RUNNER_TEMP/go.sh" <<'EOF'
+          cat install.sh | bash
+          EOF
+          run="env COMFY_ON_TAP_TARBALL=file://$RUNNER_TEMP/code.tar.gz bash $RUNNER_TEMP/go.sh"
+          [ "${{ matrix.user }}" = normal ] || run="sudo -H $run"
+          printf 'y\ny\n1\n' | script -qefc "$run" /dev/null
+      - name: Does it answer, and only on this machine?
+        run: |
+          for i in $(seq 60); do curl -sf -o /dev/null http://127.0.0.1:8188/system_stats && break; sleep 5; done
+          curl -sf -o /dev/null http://127.0.0.1:8188/system_stats
+          curl -sf http://127.0.0.1:8190/api/status | tee /dev/stderr | grep -q '"first_password": true'
+          curl -sf -o /dev/null http://127.0.0.1:8190/
+          ! curl -s -m 5 -o /dev/null "http://$(hostname -I | awk '{print $1}'):8188/"
+      - name: Logs
+        if: failure()
+        run: sudo docker ps -a; sudo docker logs comfy-on-tap-controller; sudo docker logs --tail 80 comfy-on-tap-comfyui
+
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: The Mac's own bash can read it, and it explains what is missing
+        run: |
+          /bin/bash -n install.sh && /bin/bash -n setup.sh
+          ! command -v docker || exit 0
+          (cat install.sh | /bin/bash 2>&1 || true) | tee /dev/stderr | grep -q "Docker Desktop is needed first"

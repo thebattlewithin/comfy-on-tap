@@ -68,14 +68,35 @@ saving one that leaves less than $0.50 to work with.
 
 ## Install
 
-You need:
+You need a Linux computer, a rented Linux server (VPS) or a Mac. It needs no GPU, but about 15 GB of disk space. Open a terminal on it and
+paste this line:
 
-- a Linux server (x86-64) with [Docker and the compose plugin](https://docs.docker.com/engine/install/), and a user that can run
-  `docker`. It needs no GPU;
-- a [CloudRift](https://www.cloudrift.ai) account with some balance (with the default settings, about $5.10 to start the
-  cheapest GPU and $6 for an RTX PRO 6000) and an API key from its console. Make a key just for this, so you can revoke it on its own.
+```bash
+curl -fsSL https://comfyontap.com/install.sh | bash
+```
 
-On the server:
+It checks for [Docker](https://docs.docker.com/get-started/get-docker/) and offers to install it on Linux; on a Mac, install Docker Desktop
+first. It then asks who may open the pages, downloads comfy-on-tap to `~/comfy-on-tap` and starts it. It asks before it changes anything
+outside that folder. You can [read the script](install.sh) first.
+
+| Where | Good to know |
+|---|---|
+| Linux at home | The best place: it is always on. Intel, AMD and ARM processors; tested on Ubuntu |
+| VPS | Choose "only this computer". The installer then shows the line that opens the pages on your own computer, safely through SSH |
+| Mac | **While the Mac sleeps, nothing can turn your GPU off, and it keeps costing money.** Turn it off before you close the lid. Give Docker at least 4 GB of memory |
+
+You also need a [CloudRift](https://www.cloudrift.ai) account with some balance: with the default settings, about $5.10 to start the cheapest
+GPU and $6 for an RTX PRO 6000.
+
+Then **open the control panel right away**:
+
+1. Log in with the password **Gustaf**. It only works for this first login.
+2. Choose your own password. Until you do, nothing else opens, for anybody.
+3. Add your CloudRift API key. The page explains where to get one, checks it and saves it.
+
+<details><summary>Without the installer</summary>
+
+With [Docker and the compose plugin](https://docs.docker.com/engine/install/) already there:
 
 ```bash
 git clone https://github.com/thebattlewithin/comfy-on-tap.git
@@ -83,13 +104,7 @@ cd comfy-on-tap
 ./setup.sh
 ```
 
-The script asks for the address to listen on, then builds and starts two containers. At the end it shows the addresses.
-
-Then **open the control panel right away**:
-
-1. Log in with the password **Gustaf**. It only works for this first login.
-2. Choose your own password. Until you do, nothing else opens, for anybody.
-3. Add your CloudRift API key. The page explains where to get one, checks it and saves it.
+</details>
 
 ### Settings
 
@@ -230,8 +245,10 @@ alerts as notifications.
 Turn the GPU off first. Then, to update:
 
 ```bash
-git pull && ./setup.sh
+curl -fsSL https://comfyontap.com/install.sh | bash
 ```
+
+Your settings, keys, workflows and images stay. If you used `git clone`, `git pull && ./setup.sh` does the same.
 
 To remove it, **check in the CloudRift console that no instance is running**, because the guards stop with the containers:
 

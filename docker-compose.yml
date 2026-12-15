@@ -22,7 +22,6 @@ services:
       - ./controller:/app:ro
       - ./worker:/worker:ro
       - ${DATA_ROOT}/comfy/custom_nodes:/comfy/custom_nodes:ro
-      - /etc/localtime:/etc/localtime:ro
     ports:
       - "${BIND_IP}:8190:8190"        # control panel; the worker tunnel (8189) stays on the docker network
     networks: [comfy]
@@ -54,7 +53,6 @@ services:
       - ${DATA_ROOT}/comfy/models:/opt/ComfyUI/models      # models on the server (usually empty; they live on the worker)
       - ${DATA_ROOT}/output:/opt/ComfyUI/output            # results from the worker land here
       - ${DATA_ROOT}/controller/state:/state:ro
-      - /etc/localtime:/etc/localtime:ro
     ports:
       - "${BIND_IP}:8188:8188"
     networks: [comfy]
