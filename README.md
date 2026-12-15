@@ -9,8 +9,8 @@ terminated, so you stop paying.
 
 ```
  your computer (browser)          your server (Docker, no GPU)                   CloudRift (rented on demand)
- ┌──────────────────┐   :8188   ┌───────────────────────────────────┐   SSH    ┌──────────────────────────┐
- │ ComfyUI          │─────────► │ ComfyUI (CPU)                     │  tunnel  │ GPU VM                   │
+ ┌──────────────────┐           ┌───────────────────────────────────┐   SSH    ┌──────────────────────────┐
+ │ ComfyUI          │──:8188──► │ ComfyUI (CPU)                     │  tunnel  │ GPU VM                   │
  │ control panel    │──:8190──► │  ├ bridge: Run ─► GPU, results ◄─ │◄───────► │ ComfyUI, models, the same│
  └──────────────────┘           │  └ power button                   │ (no open │ custom nodes             │
                                 │ controller: rents, sets up,       │  ports)  └──────────────────────────┘
