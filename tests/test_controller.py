@@ -896,6 +896,7 @@ class WebBase(Base):
         super().setUp()
         self.started = []
         self.addCleanup(setattr, ctl, "start_worker", ctl.start_worker)
+        self.real_start = ctl.start_worker
         ctl.start_worker = lambda *a: (self.started.append(a), (True, "started"))[1]
 
     def call(self, method, path, body=None, host="gpu.example:8190", csrf=True, **headers):
@@ -1107,6 +1108,31 @@ class Settings(WebBase):
                 mock.patch.object(ctl, "push_secrets", lambda st: did.append(("push", ctl.secret("hf_token")))):
             self.assertEqual(self.post("key", id="hf", remove=True)[0], 200)
         self.assertEqual(did, [("wipe", "hf_some_token"), ("push", "")])
+
+    def test_creator_mode_hides_the_balance_everywhere(self):
+        self.cloud.balance = 1234.0
+        ctl.refresh_balance()
+        ctl.LOG.append("2026-01-01 00:00:00 [ctl] ALERT WARN: CloudRift balance low: $12.34 - in about 9 min")
+        ctl.set_state(alerts=[{"id": "1", "ts": 1, "level": "warn", "title": "CloudRift balance low: $12.34", "text": "It ends in about 9 min."},
+                              {"id": "2", "ts": 2, "level": "info", "title": "Rented a GPU worker", "text": "RTX 5090 at $0.65/h."}])
+        self.assertIn("12.34", json.dumps(self.call("GET", "/api/status", **self.auth)[1]["alerts"]))
+        self.assertEqual(self.call("POST", "/api/creator", {"on": True})[0], 401)
+        self.assertEqual(self.call("POST", "/api/creator", {"on": True}, **self.auth)[0], 200)
+        st = self.call("GET", "/api/status", **self.auth)[1]
+        self.assertTrue(st["creator_mode"])
+        self.assertEqual(st["alerts"][0]["title"], "CloudRift balance low: $*****.**")
+        self.assertIn("soon", st["alerts"][0]["text"])
+        self.assertIn("$0.65/h", st["alerts"][1]["text"])                    # prices stay
+        self.assertNotIn("12.34", json.dumps(self.call("GET", "/api/log", **self.auth)[1]))
+        self.assertIn("$*****.**", self.post("key", id="provider", key="new-key-1234")[1])
+        ctl.start_worker = self.real_start
+        self.cloud.balance = 501.0
+        msg = self.call("POST", "/api/on", {}, **self.auth)[1]["message"]
+        self.assertIn("too low", msg)
+        self.assertNotIn("5.01", msg)
+        self.assertEqual(ctl.STATE["alerts"][0]["title"], "CloudRift balance low: $12.34")       # only hidden, not lost
+        self.call("POST", "/api/creator", {"on": False}, **self.auth)
+        self.assertIn("12.34", json.dumps(self.call("GET", "/api/log", **self.auth)[1]))
 
     def test_limits(self):
         self.assertEqual(self.post("limits", max_price=1.25, max_hours=4)[0], 200)

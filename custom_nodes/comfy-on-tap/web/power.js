@@ -16,6 +16,7 @@ let startBox = null;          // the small card that shows a start while the men
 let startHidden = false;      // the user closed it for this start
 
 const money = (c) => (c == null ? "?" : "$" + (c / 100).toFixed(2));
+const bal = (c) => (S?.creator_mode ? "$*****.**" : money(c));          // every amount that gives the balance away
 const dur = (s) => {
   s = Math.max(0, Math.round(s || 0));
   const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60);
@@ -68,8 +69,7 @@ function summaryLine() {
   const g = S.progress;
   if (g) return `GPU worker starting · step ${g.step} of ${g.steps.length}: ${g.name} · ${clock(g.elapsed_s)} so far`;
   const p = { on: "on", off: "off", starting: "starting", stopping: "stopping", error: "setup failed" }[S.phase];
-  const bal = money(S.balance?.effective_cents ?? S.balance?.cents);
-  return `GPU worker ${p} · balance ${bal}${S.instance ? ` · ${money(S.instance.cost_per_hour_cents)}/h` : ""}`;
+  return `GPU worker ${p} · balance ${bal(S.balance?.effective_cents ?? S.balance?.cents)}${S.instance ? ` · ${money(S.instance.cost_per_hour_cents)}/h` : ""}`;
 }
 
 // A start takes minutes and is silent for much of that: show the steps, the time and what to expect, so it does not look stuck.
@@ -181,8 +181,8 @@ function render() {
     rows.push(["Up", `${dur(i.uptime_s)} · ≈ ${money(i.cost_so_far_cents)}`]);
   }
   if (w) rows.push(["GPU", `${esc(w.gpu || "")} · queue ${w.queue_running + w.queue_pending}`]);
-  rows.push(["Balance", `${money(b.effective_cents ?? b.cents)}${b.runway_minutes != null ? ` · ≈ ${dur(b.runway_minutes * 60)} to auto-off at ${money(b.floor_cents)}` : ` · auto-off at ${money(b.floor_cents)}`}
-    <button data-a="floor" class="ontap-link">Change</button>`]);
+  rows.push(["Balance", `${bal(b.effective_cents ?? b.cents)}${b.runway_minutes != null && !S.creator_mode ? ` · ≈ ${dur(b.runway_minutes * 60)} to auto-off at ${money(b.floor_cents)}` : ` · auto-off at ${money(b.floor_cents)}`}
+    <button data-a="floor" class="ontap-link">Change</button><br><label class="dim"><input type="checkbox" data-creator ${S.creator_mode ? "checked" : ""}> Creator mode: hide my balance</label>`]);
   if (p === "on") {
     const hold = S.idle.hold_until && S.idle.hold_until > S.now ? ` · hold until ${new Date(S.idle.hold_until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "";
     rows.push(["Idle", S.idle.minutes ? `${dur(S.idle.idle_for_s)} of ${S.idle.minutes} min${hold}` : "guard off"]);
@@ -219,6 +219,7 @@ function render() {
       <a href="${esc(panelUrl)}" target="_blank" rel="noopener">Control panel ↗</a>
     </div>`;
   pop.querySelectorAll("button[data-a]").forEach((el) => (el.onclick = () => act(el.dataset.a)));
+  pop.querySelector("[data-creator]").onchange = (e) => call("creator", { on: e.target.checked });
   pop.querySelectorAll("[data-use]").forEach((el) => (el.onclick = () => call("gpu", { choice: el.dataset.use })));
   const sw = pop.querySelector("[data-switch]");
   if (sw) sw.onclick = () => switchGpu(S.progress.switch);
@@ -315,7 +316,7 @@ async function refreshOffers() {
 
 // The example is 10% of the reported balance; it is left out when that is not lower than the current cutoff.
 function cutoffHint(b) {
-  const example = b.cents == null ? 0 : Math.round(b.cents * 0.1);
+  const example = b.cents == null || S.creator_mode ? 0 : Math.round(b.cents * 0.1);
   return `Minimum $0.01. A lower cutoff ${example >= 1 && example < b.floor_cents ? `(e.g. ${money(example)}) ` : ""}allows for longer runtime, `
     + `but leaves less room if ${S.provider.label}'s figures lag behind.`;
 }
@@ -323,9 +324,9 @@ function cutoffHint(b) {
 function cutoffCaution(dollars) {
   const b = S.balance, left = b.effective_cents, cutoff = Math.round(dollars * 100);
   if (left == null) return null;
-  if (S.instance && left - b.margin_cents < cutoff) return [`About ${money(left)} is left, so a cutoff of ${money(cutoff)} turns the GPU off now.`, "Save and turn off"];
-  if (left <= cutoff) return [`Caution: your balance (${money(left)}) is not above this cutoff, so the GPU cannot be turned on until you top up or lower the cutoff.`, "Save anyway"];
-  if (left - cutoff < 50) return [`Caution: this cutoff is only ${money(left - cutoff)} below your balance (${money(left)}). It may stop the GPU worker before any work can be performed.`, "Save anyway"];
+  if (S.instance && left - b.margin_cents < cutoff) return [`About ${bal(left)} is left, so a cutoff of ${money(cutoff)} turns the GPU off now.`, "Save and turn off"];
+  if (left <= cutoff) return [`Caution: your balance (${bal(left)}) is not above this cutoff, so the GPU cannot be turned on until you top up or lower the cutoff.`, "Save anyway"];
+  if (left - cutoff < 50) return [`Caution: this cutoff is only ${bal(left - cutoff)} below your balance (${bal(left)}). It may stop the GPU worker before any work can be performed.`, "Save anyway"];
   return null;
 }
 
@@ -549,6 +550,7 @@ style.textContent = `
 .ontap-start ul { margin: 0; padding-left: 18px; font-size: 12px; }
 .ontap-start button { font: inherit; margin: 6px 0; padding: 4px 10px; border-radius: 6px; border: 1px solid #d29922; background: none; color: inherit; cursor: pointer; }
 .ontap-note { color: #d29922; margin-top: 6px; }
+.ontap-rows label.dim { opacity: .75; cursor: pointer; }
 .ontap-with { display: flex; gap: 6px; align-items: center; margin-top: 8px; cursor: pointer; }
 .ontap-startbox { display: flex; align-items: flex-start; gap: 6px; border-left: 3px solid #d29922; box-sizing: border-box; max-width: calc(100vw - 32px); }
 .ontap-startbox button { font: inherit; line-height: 1.45; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }

@@ -102,6 +102,11 @@ The **Settings** button in the control panel has:
 | Hugging Face and Civitai tokens | Only for models you have to log in for |
 | Password | Changes the control panel password and logs everybody else out |
 
+**Creator mode**, for streams and tutorials: tick it next to the balance, in the control panel or in ComfyUI's power menu. Both then
+show `$*****.**` instead of your balance, also in alerts, messages, the log, `comfy-tap` and the Mac notifications. Prices, the cost of a
+session and your cutoff stay visible. It cannot hide anything on CloudRift's own website, so do not open their console on a stream. Alerts
+sent through `NTFY_URL` keep the real amounts.
+
 What you save there is used instead of `config.env`, which has the rest of the settings. Forgot the password? It is in
 `data/controller/secrets/panel_password` on the server. You can also put a new one there; it applies at once.
 

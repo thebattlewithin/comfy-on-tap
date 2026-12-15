@@ -137,6 +137,23 @@ def money(cents):
     return "?" if cents is None else f"${cents / 100:.2f}"
 
 
+# Creator mode hides the balance, for a stream or a tutorial. The pages hide the figures they show themselves; the sentences
+# written here (alerts, log, answers) lose every amount when they are about the balance.
+HIDDEN = "$*****.**"
+
+
+def veil(text):
+    if not isinstance(text, str) or not STATE.get("creator_mode") or not re.search(r"balance|\bleft\b", text, re.I):
+        return text
+    return re.sub(r"in about \d+ min", "soon", re.sub(r"-?\$-?\d[\d,]*(\.\d+)?", lambda m: HIDDEN, text))
+
+
+def veil_alert(a):
+    """Title and text belong together: one can name the balance and the other the amount."""
+    title, _, text = veil(f"{a['title']}\n{a.get('text') or ''}").partition("\n")
+    return {**a, "title": title, "text": text}
+
+
 # ============================================================================= logging
 LOG = collections.deque(maxlen=4000)
 _log_lock = threading.Lock()
@@ -2125,7 +2142,7 @@ def status():
         shown = {**shown, "fit": fit(shown, need), "spill_gib": spill_gib(shown, need), "old": old_for(shown, need)}
     runway = (eff - floor_cents()) / rate * 60 if (eff is not None and rate and inst) else None
     return {
-        "phase": st["phase"], "detail": st.get("detail", ""), "progress": progress(st), "instance": inst, "worker": w,
+        "phase": st["phase"], "detail": veil(st.get("detail", "")), "progress": progress(st), "instance": inst, "worker": w,
         "balance": {"cents": RT.balance, "effective_cents": eff, "pending_cents": RT.pending,
                     "checked_at": RT.balance_at if RT.balance is not None else None, "error": RT.balance_err,
                     "floor_cents": floor_cents(), "warn_cents": warn_cents(), "margin_cents": guard_margin(rate),
@@ -2133,7 +2150,8 @@ def status():
         "idle": {"minutes": st.get("idle_minutes"), "idle_for_s": idle_for, "hold_until": st.get("hold_until"),
                  "busy": sorted(RT.busy_tasks) + (["queue"] if worker_busy() else [])},
         "downloads": list(RT.downloads.values())[-10:],
-        "alerts": (st.get("alerts") or [])[-30:],
+        "alerts": [veil_alert(a) for a in (st.get("alerts") or [])[-30:]],
+        "creator_mode": bool(st.get("creator_mode")),
         "others": RT.others,
         "last_session": st.get("last_session"),
         "offer": shown,
@@ -2356,6 +2374,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def _send(self, code, body, ctype="application/json", headers=()):
+        if isinstance(body, dict) and "message" in body:
+            body = {**body, "message": veil(body["message"])}
         data = body if isinstance(body, bytes) else json.dumps(body, default=str).encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -2417,7 +2437,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._send(200, settings())
             if u.path == "/api/log":
                 n = min(3000, int((q.get("n") or ["300"])[0]))
-                return self._send(200, {"lines": list(LOG)[-n:]})
+                return self._send(200, {"lines": [veil(line) for line in list(LOG)[-n:]]})
             if u.path == "/api/offers":
                 return self._send(200, {"offers": offers(refresh="refresh" in q), "disks": RT.disks, "error": getattr(RT, "offers_err", None)})
             if u.path == "/api/templates":
@@ -2519,6 +2539,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._send(400, {"ok": False, "message": "That does not look like a key: it is too short or has spaces in it."})
             ok, msg = save_provider_key(key) if kind == "provider" else save_token(kind, key)
             return self._send(200 if ok else 400, {"ok": ok, "message": msg})
+        if path == "/api/creator":
+            on = body.get("on") is True
+            set_state(creator_mode=on)
+            return self._send(200, {"ok": True, "message": "Creator mode is on: your balance is hidden." if on else "Creator mode is off."})
         if path == "/api/settings/limits":
             ok, msg = save_limits(body)
             return self._send(200 if ok else 400, {"ok": ok, "message": msg})

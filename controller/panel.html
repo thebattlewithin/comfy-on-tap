@@ -228,6 +228,7 @@ button.icon.spin svg { animation: spin .8s linear infinite; }
         <a id="console" target="_blank" rel="noopener" hidden></a>
       </div>
       <dl class="kv" style="margin-top:8px" id="balKv"></dl>
+      <label class="row" style="margin-top:10px;cursor:pointer"><input type="checkbox" id="creator"> <span title="For a stream or a tutorial. It also works in ComfyUI. The provider's own website still shows your balance.">Creator mode: hide my balance</span></label>
       <form style="margin-top:12px" id="floorForm">
         <div class="row" style="flex-wrap:nowrap"><label for="floorIn">Turn off before balance falls below $</label><input id="floorIn" type="number" min="0.01" step="0.01" required></div>
         <p class="muted" style="margin:8px 0" id="floorHint"></p>
@@ -298,6 +299,7 @@ button.icon.spin svg { animation: spin .8s linear infinite; }
 <script>
 const $ = (id) => document.getElementById(id);
 const money = (c) => c == null ? "?" : "$" + (c / 100).toFixed(2);
+const bal = (c) => S?.creator_mode ? "$*****.**" : money(c);          // every amount that gives the balance away
 const gb = (b) => b == null ? "?" : (b / 1e9).toFixed(1) + " GB";
 const dur = (s) => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60); return h ? `${h} h ${m} min` : `${m} min`; };
 const clock = (s) => { s = Math.max(0, Math.round(s || 0)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
@@ -339,7 +341,7 @@ async function post(path, body) {
 }
 // The example is 10% of the reported balance; it is left out when that is not lower than the current cutoff.
 function cutoffHint(b) {
-  const example = b.cents == null ? 0 : Math.round(b.cents * 0.1);
+  const example = b.cents == null || S.creator_mode ? 0 : Math.round(b.cents * 0.1);
   return `Minimum $0.01. A lower cutoff ${example >= 1 && example < b.floor_cents ? `(e.g. ${money(example)}) ` : ""}allows for longer runtime, `
     + `but leaves less room if ${S.provider.label}'s figures lag behind.`;
 }
@@ -347,9 +349,9 @@ function cutoffHint(b) {
 function cutoffCaution(dollars) {
   const b = S.balance, left = b.effective_cents, cutoff = Math.round(dollars * 100);
   if (left == null) return null;
-  if (S.instance && left - b.margin_cents < cutoff) return [`About ${money(left)} is left, so a cutoff of ${money(cutoff)} turns the GPU off now.`, "Save and turn off"];
-  if (left <= cutoff) return [`Caution: your balance (${money(left)}) is not above this cutoff, so the GPU cannot be turned on until you top up or lower the cutoff.`, "Save anyway"];
-  if (left - cutoff < 50) return [`Caution: this cutoff is only ${money(left - cutoff)} below your balance (${money(left)}). It may stop the GPU worker before any work can be performed.`, "Save anyway"];
+  if (S.instance && left - b.margin_cents < cutoff) return [`About ${bal(left)} is left, so a cutoff of ${money(cutoff)} turns the GPU off now.`, "Save and turn off"];
+  if (left <= cutoff) return [`Caution: your balance (${bal(left)}) is not above this cutoff, so the GPU cannot be turned on until you top up or lower the cutoff.`, "Save anyway"];
+  if (left - cutoff < 50) return [`Caution: this cutoff is only ${bal(left - cutoff)} below your balance (${bal(left)}). It may stop the GPU worker before any work can be performed.`, "Save anyway"];
   return null;
 }
 
@@ -391,10 +393,11 @@ function render(s) {
   con.hidden = !s.provider.console_url;
   con.href = s.provider.console_url;
   con.textContent = `${s.provider.label} Console ↗`;
-  $("balance").textContent = money(b.effective_cents ?? b.cents);
-  kv($("balKv"), [["Reported", money(b.cents)], b.pending_cents < 0 ? ["Pending charges", money(-b.pending_cents)] : null,
+  $("balance").textContent = bal(b.effective_cents ?? b.cents);
+  $("creator").checked = s.creator_mode;
+  kv($("balKv"), [["Reported", bal(b.cents)], b.pending_cents < 0 ? ["Pending charges", bal(-b.pending_cents)] : null,
     ["Warn below", money(b.warn_cents)],
-    b.runway_minutes != null ? ["Runway", `≈ ${dur(b.runway_minutes * 60)} until auto-off`] : null,
+    b.runway_minutes != null && !s.creator_mode ? ["Runway", `≈ ${dur(b.runway_minutes * 60)} until auto-off`] : null,
     ["Checked", when(b.checked_at)], b.error ? ["Error", `<span style="color:var(--err)">${esc(b.error)}</span>`] : null]);
 
   if (!floorEdited && document.activeElement !== $("floorIn")) $("floorIn").value = (b.floor_cents / 100).toFixed(2);
@@ -404,8 +407,8 @@ function render(s) {
   const lowNow = b.effective_cents != null && b.effective_cents < b.floor_cents;
   if (!s.api_key_present && inSettings()) ban.className = "banner";        // the page itself says it
   else if (!s.api_key_present) { ban.className = "banner show error"; ban.innerHTML = `No ${esc(s.provider.label)} API key yet. <a href="#settings">Add it in the settings</a> to rent a GPU.`; }
-  else if (lowNow) { ban.className = "banner show error"; ban.textContent = `Balance ${money(b.effective_cents)} is below ${money(b.floor_cents)}: the GPU cannot be turned on until you top up or lower the cutoff.`; }
-  else if (b.effective_cents != null && b.effective_cents < b.warn_cents) { ban.className = "banner show warn"; ban.textContent = `Balance is low (${money(b.effective_cents)}). The worker is terminated automatically before it reaches ${money(b.floor_cents)}.`; }
+  else if (lowNow) { ban.className = "banner show error"; ban.textContent = `Balance ${bal(b.effective_cents)} is below ${money(b.floor_cents)}: the GPU cannot be turned on until you top up or lower the cutoff.`; }
+  else if (b.effective_cents != null && b.effective_cents < b.warn_cents) { ban.className = "banner show warn"; ban.textContent = `Balance is low (${bal(b.effective_cents)}). The worker is terminated automatically before it reaches ${money(b.floor_cents)}.`; }
   else ban.className = "banner";
 
   if (document.activeElement !== $("idleMin")) $("idleMin").value = s.idle.minutes ?? 30;
@@ -626,6 +629,7 @@ $("floorForm").onsubmit = async (e) => {
   }
   if ((await post("/api/floor", { dollars })).ok) floorEdited = false;
 };
+$("creator").onchange = async (e) => { await post("/api/creator", { on: e.target.checked }); refreshLog(); };
 $("idleSave").onclick = () => post("/api/idle", { minutes: Number($("idleMin").value) });
 document.querySelectorAll("[data-hold]").forEach((b) => b.onclick = () => post("/api/hold", { minutes: Number(b.dataset.hold) }));
 $("syncNodes").onclick = () => post("/api/nodes/sync");

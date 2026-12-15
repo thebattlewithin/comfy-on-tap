@@ -128,8 +128,9 @@ def status():
     if w:
         print("gpu        %s  ComfyUI %s  queue %d+%d" % (w.get("gpu"), w.get("comfyui_version"),
                                                          w["queue_running"], w["queue_pending"]))
-    run = " (about %.0f min to auto-off)" % b["runway_minutes"] if b.get("runway_minutes") is not None else ""
-    print("balance    %s%s; warn %s, auto-off %s" % (money(b.get("effective_cents")), run, money(b["warn_cents"]),
+    hide = s.get("creator_mode")
+    run = " (about %.0f min to auto-off)" % b["runway_minutes"] if b.get("runway_minutes") is not None and not hide else ""
+    print("balance    %s%s; warn %s, auto-off %s" % ("$*****.**" if hide else money(b.get("effective_cents")), run, money(b["warn_cents"]),
                                                     money(b["floor_cents"])))
     if s["phase"] == "on":
         print("idle       %.0f of %s min" % (s["idle"]["idle_for_s"] / 60, s["idle"]["minutes"]))
