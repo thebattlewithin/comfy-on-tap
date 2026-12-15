@@ -44,7 +44,7 @@ import urllib.request
 import uuid
 
 import providers
-from providers import ProviderError
+from providers import ApiKeyRefused, ProviderError
 
 
 # ============================================================================= configuration
@@ -124,6 +124,11 @@ C = {
     "terminate_all_low": _bool("TERMINATE_ALL_ON_LOW_BALANCE"),
 }
 
+# Settings that can also be changed on the settings page: (lowest, highest) as people enter them, and how many of C's units
+# one of those is. What is saved there is used instead of config.env, like the low-balance cutoff.
+LIMITS = {"max_price": (0.05, 100.0, 100), "max_hours": (0.0, 168.0, 1)}
+CONFIGURED = {k: C[k] for k in LIMITS}         # what config.env says
+
 SAFE_DIR = re.compile(r"^[A-Za-z0-9_\-]+(/[A-Za-z0-9_\-]+)*$")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_\-.+()\[\]]+$")     # no spaces: bootstrap.sh's list is whitespace-separated
 
@@ -190,7 +195,14 @@ def init_state():
         STATE = {}
     for k, v in DEFAULT_STATE.items():
         STATE.setdefault(k, v)
+    apply_limits()
     _write_state()
+
+
+def apply_limits():
+    saved = STATE.get("limits") or {}
+    for k in LIMITS:
+        C[k] = float(saved.get(k, CONFIGURED[k]))
 
 
 def st_get(key, default=None):
@@ -1072,6 +1084,20 @@ def secret(name):
         return ""
 
 
+def save_secret(name, value):
+    """Writes a secret so that it is complete and private at every moment; an empty value removes it."""
+    f = SECRETS / name
+    if not value:
+        f.unlink(missing_ok=True)
+        return
+    tmp = f.with_name(f".{name}.new")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as out:
+        out.write(value + "\n")
+    os.chmod(tmp, 0o600)
+    tmp.replace(f)
+
+
 def hf_headers(url):
     host = urllib.parse.urlparse(url).hostname or ""
     tok = secret("hf_token") if host.endswith("huggingface.co") else secret("civitai_token") if "civitai" in host else ""
@@ -1456,7 +1482,7 @@ def start_worker(preload=None, extra_models=None):
     with RT.op:
         st = snapshot()
         if not PROVIDER.key_present():
-            return False, f"No {PROVIDER.label} API key on the server yet (see README: Install)."
+            return False, f"No {PROVIDER.label} API key yet. Add it under Settings in the control panel."
         if RT.provision_thread and RT.provision_thread.is_alive():
             return False, "The worker is already starting."
         if st["phase"] == "on":
@@ -2126,6 +2152,124 @@ def status():
     }
 
 
+# ============================================================================= settings page
+# Keys go in and never come out: the page only learns whether one is there.
+TOKENS = {                                       # id: (file, name, where to make one, address that tells whose it is)
+    "hf": ("hf_token", "Hugging Face", "https://huggingface.co/settings/tokens", "https://huggingface.co/api/whoami-v2"),
+    "civitai": ("civitai_token", "Civitai", "https://civitai.com/user/account", "https://civitai.com/api/v1/me"),
+}
+KEY_TEXT = re.compile(r"^[\x21-\x7e]{8,500}\Z")      # no spaces or line breaks: it goes into an HTTP header
+MIN_PASSWORD = 8
+
+
+def settings():
+    return {
+        "keys": [{"id": "provider", "label": PROVIDER.label, "set": PROVIDER.key_present(), "url": PROVIDER.console_url}]
+                + [{"id": k, "label": label, "set": bool(secret(f)), "url": url} for k, (f, label, url, _) in TOKENS.items()],
+        "limits": {k: {"value": C[k] / unit, "default": CONFIGURED[k] / unit, "min": low, "max": high}
+                   for k, (low, high, unit) in LIMITS.items()},
+        "min_password": MIN_PASSWORD,
+    }
+
+
+def save_provider_key(key):
+    """Tries the key first. While a GPU is rented, only a key that can see (and so end) that machine is accepted."""
+    iid = st_get("instance_id")
+    if not key and iid:
+        return False, "Turn the GPU off first: without the key it could not be turned off any more."
+    if key:
+        p = PROVIDER.with_key(key)
+        try:
+            a = p.account()
+            if iid and p.machine(iid) is None:
+                return False, "This key belongs to another account than the GPU that is on now. Turn the GPU off first."
+        except ApiKeyRefused:
+            return False, f"{PROVIDER.label} does not accept this key. Check that you copied all of it. Nothing was saved."
+        except ProviderError as e:
+            return False, f"Could not check the key with {PROVIDER.label}, so nothing was saved. Try again in a minute. ({e})"
+    with RT.op:                                  # not while a start is being decided
+        if st_get("instance_id") != iid or (RT.provision_thread and RT.provision_thread.is_alive()):
+            return False, "A GPU is just being turned on or off. Try again in a minute."
+        save_secret(PROVIDER.key_file, key)
+        # the new account's figures at once: the balance guard must not be without one while a GPU is on
+        RT.balance, RT.pending, RT.holds = (float(a.balance), float(a.pending), dict(a.holds)) if key else (None, 0.0, {})
+        RT.balance_at, RT.balance_err, RT.balance_err_since = time.time() if key else 0.0, None, None
+        RT.others, RT.orphan_seen = [], {}
+        RT.offers, RT.offers_at, RT.offers_err, RT.disks = None, 0, None, []
+        RT.balance_due = RT.orphans_at = 0
+    log(f"{PROVIDER.label} API key {'saved' if key else 'removed'}")
+    if not key:
+        return True, f"{PROVIDER.label} key removed."
+    refresh_balance()
+    low = "" if float(a.balance) > floor_cents() else (f" That is not above your {money(floor_cents())} cutoff, so top up or lower the "
+                                                      "cutoff before you turn a GPU on.")
+    return True, f"The key works and is saved. Your {PROVIDER.label} balance is {money(float(a.balance))}.{low}"
+
+
+def save_token(kind, token):
+    f, label, _, check = TOKENS[kind]
+    st = snapshot()
+    if st["phase"] not in ("off", "on"):
+        return False, "The GPU is being turned on or off. Try again when that is done."
+    note = ""
+    if token:
+        try:
+            req = urllib.request.Request(check, headers={"Authorization": f"Bearer {token}", "User-Agent": "comfy-on-tap"})
+            urllib.request.urlopen(req, timeout=15).read()
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                return False, f"{label} does not accept this token. Check that you copied all of it. Nothing was saved."
+            note = f" {label} could not check it just now."
+        except OSError:
+            note = f" {label} could not check it just now."
+    if st["phase"] == "on" and not token:
+        wipe_secrets(st)                         # while we still know there is one
+    save_secret(f, token)
+    log(f"{label} token {'saved' if token else 'removed'}")
+    if st["phase"] == "on":
+        try:
+            push_secrets(st)
+        except Exception as e:                   # the GPU machine does not answer
+            log(f"could not update the model site tokens on the worker: {e.__class__.__name__}")
+            note += " The GPU that is on now could not be told; the change applies from the next start."
+    return True, f"{label} token {'saved' if token else 'removed'}.{note}"
+
+
+def save_limits(values):
+    new = dict(st_get("limits") or {})
+    for k, v in values.items():
+        if k not in LIMITS:
+            return False, "Unknown setting."
+        low, high, unit = LIMITS[k]
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            v = float("nan")
+        if not low <= v <= high:                 # also refuses "not a number"
+            return False, {"max_price": f"The highest price must be between ${low:.2f} and ${high:.0f} per hour.",
+                           "max_hours": f"The longest session must be between {low:g} and {high:g} hours."}[k]
+        new[k] = round(v * unit, 4)
+    with _state_lock:
+        set_state(limits=new)
+        apply_limits()
+    if RT.offers:                                # the list on screen follows at once, not at its next refresh
+        RT.offers = [{**o, "auto_ok": auto_ok(o), "cheap_ok": cheap_ok(o)} for o in RT.offers]
+    RT.warned.discard("cap")
+    return True, "Saved."
+
+
+def change_password(current, new):
+    if not check_password(current):
+        return False, "The current password is wrong."
+    if not isinstance(new, str) or not MIN_PASSWORD <= len(new) <= 200 or new != new.strip() or not new.isprintable():
+        return False, f"The new password needs at least {MIN_PASSWORD} characters, and no space at the start or end."
+    if FIRST_PASSWORD.lower() in new.lower():
+        return False, f"Choose one without \"{FIRST_PASSWORD}\" in it: everybody knows that one."
+    save_secret(PASSWORD_FILE.name, new)
+    log("the control panel password was changed; everybody else is logged out")
+    return True, "Password changed. Everybody else is logged out."
+
+
 # ============================================================================= login
 # Who may do what:
 #   * a person with the password (login cookie, or "Authorization: Bearer <password>" from scripts): everything
@@ -2155,9 +2299,18 @@ def _secret_file(path, make):
     return v
 
 
+# What a new installation starts with. Everybody can read it here, so it opens nothing but the page to choose your own.
+FIRST_PASSWORD = "Gustaf"
+
+
 def panel_password():
-    """Read on every use, so editing the file takes effect at once (and logs everybody out)."""
-    return _secret_file(PASSWORD_FILE, lambda: secrets.token_urlsafe(15))
+    """Read on every use, so editing the file takes effect at once (and logs everybody out). With an API key already in
+    place there is money behind the door, so then it starts with a random one instead."""
+    return _secret_file(PASSWORD_FILE, lambda: secrets.token_urlsafe(15) if PROVIDER.key_present() else FIRST_PASSWORD)
+
+
+def first_password():
+    return panel_password().lower() == FIRST_PASSWORD.lower()
 
 
 def bridge_token():
@@ -2231,9 +2384,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return "user"
         return "bridge" if _same(self.headers.get("X-Bridge-Token"), bridge_token()) else None
 
+    def _login_cookie(self):
+        return [("Set-Cookie", f"{COOKIE}={new_session()}; Path=/; HttpOnly; SameSite=Strict; "
+                               f"Max-Age={int(C['login_days'] * 86400)}")]
+
     def _denied(self):
-        return self._send(401, {"ok": False, "error": "login required", "login_required": True,
-                                "message": "Log in with the control panel password first."})
+        first = first_password()
+        return self._send(401, {"ok": False, "error": "login required", "login_required": True, "first_password": first,
+                                "message": "First open the control panel and choose your own password." if first
+                                else "Log in with the control panel password first."})
 
     def do_GET(self):
         if not self._host_ok():
@@ -2246,12 +2405,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if u.path == "/api/health":
                 return self._send(200, {"ok": True})
             who = self._who()
-            if u.path == "/api/status" and who != "user":
-                return self._send(200, {"phase": st_get("phase"), "login_required": True})
-            if who is None or (who == "bridge" and not u.path.startswith("/api/models/jobs/")):
+            first = first_password()
+            if u.path == "/api/status" and (who != "user" or first):
+                return self._send(200, {"phase": st_get("phase"), "login_required": True, "first_password": first,
+                                        "choose_password": first and who == "user", "min_password": MIN_PASSWORD})
+            if who is None or (who == "user" and first) or (who == "bridge" and not u.path.startswith("/api/models/jobs/")):
                 return self._denied()
             if u.path == "/api/status":
                 return self._send(200, status())
+            if u.path == "/api/settings":
+                return self._send(200, settings())
             if u.path == "/api/log":
                 n = min(3000, int((q.get("n") or ["300"])[0]))
                 return self._send(200, {"lines": list(LOG)[-n:]})
@@ -2289,14 +2452,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if not check_password(body.get("password")):
                     log("login refused: wrong password")
                     return self._send(403, {"ok": False, "message": "Wrong password."})
-                return self._send(200, {"ok": True, "message": "Logged in."}, headers=[(
-                    "Set-Cookie", f"{COOKIE}={new_session()}; Path=/; HttpOnly; SameSite=Strict; "
-                                  f"Max-Age={int(C['login_days'] * 86400)}")])
+                return self._send(200, {"ok": True, "message": "Logged in."}, headers=self._login_cookie())
             if path == "/api/logout":
                 return self._send(200, {"ok": True, "message": "Logged out."}, headers=[(
                     "Set-Cookie", f"{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")])
             who = self._who()
-            if who is None or (who == "bridge" and path != "/api/models/ensure"):
+            if who is None or (who == "bridge" and path != "/api/models/ensure") or (
+                    who == "user" and first_password() and path != "/api/settings/password"):
                 return self._denied()
             return self._post(path, body)
         except Exception as e:
@@ -2346,6 +2508,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/floor":
             ok, msg = set_floor(body.get("dollars"))
             return self._send(200 if ok else 400, {"ok": ok, "message": msg})
+        if path == "/api/settings/key":
+            kind, key = body.get("id"), body.get("key") or ""
+            if kind != "provider" and kind not in TOKENS:
+                return self._send(400, {"ok": False, "message": "Unknown key."})
+            key = key.strip() if isinstance(key, str) else "?"
+            if not key and body.get("remove") is not True:
+                return self._send(400, {"ok": False, "message": "Paste the key first."})
+            if key and not KEY_TEXT.match(key):
+                return self._send(400, {"ok": False, "message": "That does not look like a key: it is too short or has spaces in it."})
+            ok, msg = save_provider_key(key) if kind == "provider" else save_token(kind, key)
+            return self._send(200 if ok else 400, {"ok": ok, "message": msg})
+        if path == "/api/settings/limits":
+            ok, msg = save_limits(body)
+            return self._send(200 if ok else 400, {"ok": ok, "message": msg})
+        if path == "/api/settings/password":
+            ok, msg = change_password(body.get("current"), body.get("new"))
+            return self._send(200 if ok else 400, {"ok": ok, "message": msg}, headers=self._login_cookie() if ok else ())
         if path == "/api/hold":
             m = max(0.0, min(12 * 60.0, float(body.get("minutes", 60))))
             set_state(hold_until=time.time() + m * 60 if m else 0, last_activity=time.time())
@@ -2392,8 +2571,9 @@ def main():
     log(f"controller starting; phase {STATE['phase']}, instance {STATE.get('instance_id') or '-'}; "
         f"cutoff {money(floor_cents())}, warn {money(warn_cents())}, idle {C['idle_minutes']:g} min")
     if not PROVIDER.key_present():
-        log(f"no API key yet: put it in {SECRETS / PROVIDER.key_file}")
-    log("the control panel password is in the data folder: controller/secrets/panel_password")
+        log("no API key yet: add it under Settings in the control panel")
+    log(f"log in to the control panel with the password {FIRST_PASSWORD} and choose your own" if first_password()
+        else "the control panel password is in the data folder: controller/secrets/panel_password")
     threading.Thread(target=guard_loop, daemon=True, name="guard").start()
     threading.Thread(target=download_loop, daemon=True, name="downloads").start()
     srv = Server(("0.0.0.0", int(_env("PORT", "8190"))), Handler)

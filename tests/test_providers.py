@@ -382,7 +382,7 @@ class AnotherProvider(unittest.TestCase):
         self.assertIn("Could not read the Toybox balance", why)
         self.toy.down = False
         (self.ctl.SECRETS / "toybox_api_key").unlink()
-        self.assertEqual(self.ctl.start_worker()[1], "No Toybox API key on the server yet (see README: Install).")
+        self.assertEqual(self.ctl.start_worker()[1], "No Toybox API key yet. Add it under Settings in the control panel.")
 
     def test_one_failed_balance_check_does_not_prevent_a_start(self):
         real, tries = self.toy.account, []

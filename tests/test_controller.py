@@ -6,6 +6,7 @@
 """
 import http.client
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -880,7 +881,7 @@ class Tokens(Base):
         self.assertEqual(self.cloud.terminated, ["w1"])
 
 
-class Login(Base):
+class WebBase(Base):
     @classmethod
     def setUpClass(cls):
         cls.server = ctl.Server(("127.0.0.1", 0), ctl.Handler)
@@ -915,9 +916,11 @@ class Login(Base):
         self.assertIn("SameSite=Strict", cookie)
         return cookie.split(";")[0]
 
+
+class Login(WebBase):
     def test_without_a_login_nothing_is_shown_or_done(self):
         _, st, _ = self.call("GET", "/api/status")
-        self.assertEqual(st, {"phase": "off", "login_required": True})
+        self.assertEqual(st, {"phase": "off", "login_required": True, "first_password": False, "choose_password": False, "min_password": 8})
         for path in ("/api/log", "/api/offers", "/api/templates", "/api/models/jobs/x"):
             self.assertEqual(self.call("GET", path)[0], 401, path)
         for path in ("/api/on", "/api/off", "/api/gpu", "/api/idle", "/api/hold", "/api/models/ensure",
@@ -976,12 +979,187 @@ class Login(Base):
         self.assertEqual(self.call("POST", "/api/on", csrf=False, Cookie=cookie)[0], 403)
         self.assertEqual(self.call("GET", "/api/health", host="192.0.2.10:8190")[0], 200)
 
-    def test_generated_password(self):
+    def test_a_new_installation_opens_nothing_until_a_password_is_chosen(self):
+        ctl.PASSWORD_FILE.unlink()
+        (ctl.SECRETS / "cloudrift_api_key").unlink()
+        self.assertEqual(self.call("GET", "/api/status")[1]["first_password"], True)
+        self.assertEqual(ctl.PASSWORD_FILE.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.call("POST", "/api/login", {"password": "wrong"})[0], 403)
+        code, _, cookie = self.call("POST", "/api/login", {"password": "Gustaf"})
+        self.assertEqual(code, 200)
+        me = {"Cookie": cookie.split(";")[0]}
+        st = self.call("GET", "/api/status", **me)[1]
+        self.assertTrue(st["choose_password"])
+        self.assertNotIn("balance", st)
+        for path in ("/api/settings", "/api/log", "/api/offers", "/api/templates"):
+            self.assertEqual(self.call("GET", path, **me)[0], 401, path)
+        for path in ("/api/on", "/api/off", "/api/settings/key", "/api/settings/limits", "/api/floor", "/api/models/ensure"):
+            code, j, _ = self.call("POST", path, {"id": "provider", "key": "new-key-1234"}, **me)
+            self.assertEqual((code, "choose your own" in j["message"]), (401, True), path)
+        for bad in ("Gustaf", "gustaf", "gustaf1234", "short"):
+            self.assertEqual(self.call("POST", "/api/settings/password", {"current": "Gustaf", "new": bad}, **me)[0], 400, bad)
+        self.assertEqual(self.call("POST", "/api/settings/password", {"current": "Gustaf", "new": "my own password"})[0], 401)
+        code, _, cookie = self.call("POST", "/api/settings/password", {"current": "Gustaf", "new": "my own password"}, **me)
+        self.assertEqual(code, 200)
+        self.assertEqual(self.call("GET", "/api/settings", Cookie=cookie.split(";")[0])[0], 200)
+        self.assertEqual(self.call("POST", "/api/login", {"password": "Gustaf"})[0], 403)
+        self.assertFalse(self.call("GET", "/api/status")[1]["first_password"])
+
+    def test_generated_password_when_there_is_a_key_already(self):
         ctl.PASSWORD_FILE.unlink()
         pw = ctl.panel_password()
         self.assertGreaterEqual(len(pw), 20)
         self.assertEqual(ctl.PASSWORD_FILE.stat().st_mode & 0o777, 0o600)
         self.assertEqual(ctl.panel_password(), pw)
+
+
+class Settings(WebBase):
+    """The settings page: keys go in and never come out, and nothing there can leave a rented GPU without a guard."""
+
+    def setUp(self):
+        super().setUp()
+        self.auth = {"Authorization": "Bearer correct horse"}
+        self.key = ctl.SECRETS / "cloudrift_api_key"
+        self.good = {"new-key-1234"}
+        real = type(ctl.PROVIDER)
+        cloud = self.cloud
+
+        def api(p, path, data, auth=True, timeout=60):         # a copy with another key asks the same fake company
+            if path == "/account/info" and p.api_key() not in self.good | {"fake"}:
+                raise ctl.ApiKeyRefused("/account/info: HTTP 403: API key (key hidden) not found")
+            return cloud(path, data, auth, timeout)
+        ctl.PROVIDER.__dict__.pop("api", None)
+        self.addCleanup(setattr, real, "api", real.api)
+        real.api = api
+        for f in ("hf_token", "civitai_token"):
+            (ctl.SECRETS / f).unlink(missing_ok=True)
+        self.addCleanup(lambda: [(ctl.SECRETS / f).unlink(missing_ok=True) for f in ("hf_token", "civitai_token")])
+        self.addCleanup(ctl.C.update, {k: ctl.CONFIGURED[k] for k in ctl.LIMITS})
+
+    def post(self, what, **body):
+        code, j, cookie = self.call("POST", "/api/settings/" + what, body, **self.auth)
+        return code, j["message"], cookie
+
+    def test_login_is_needed(self):
+        self.assertEqual(self.call("GET", "/api/settings")[0], 401)
+        token = {"X_Bridge_Token": ctl.bridge_token()}
+        self.assertEqual(self.call("GET", "/api/settings", **token)[0], 401)
+        for what in ("key", "limits", "password"):
+            self.assertEqual(self.call("POST", "/api/settings/" + what, {"id": "provider", "key": "new-key-1234"})[0], 401)
+            self.assertEqual(self.call("POST", "/api/settings/" + what, {}, **token)[0], 401)
+        self.assertEqual(self.key.read_text(), "fake")
+
+    def test_a_key_is_checked_saved_privately_and_never_shown(self):
+        code, msg, _ = self.post("key", id="provider", key="  new-key-1234\n")
+        self.assertEqual((code, "$20.00" in msg), (200, True), msg)
+        self.assertEqual(self.key.read_text().strip(), "new-key-1234")
+        self.assertEqual(self.key.stat().st_mode & 0o777, 0o600)
+        everything = json.dumps([self.call("GET", p, **self.auth)[1] for p in ("/api/settings", "/api/status", "/api/log")])
+        self.assertNotIn("new-key-1234", everything)
+        self.assertEqual(ctl.RT.balance, 2000)
+
+    def test_a_wrong_key_changes_nothing(self):
+        code, msg, _ = self.post("key", id="provider", key="wrong-key-99")
+        self.assertEqual(code, 400)
+        self.assertIn("does not accept", msg)
+        for bad in ("", "short", "has a space in it", "line\nbreak-inside"):
+            self.assertEqual(self.post("key", id="provider", key=bad)[0], 400, bad)
+        self.assertEqual(self.post("key", id="../panel_password", key="new-key-1234")[0], 400)
+        self.assertEqual(self.key.read_text(), "fake")
+
+    def test_no_answer_from_the_company_saves_nothing(self):
+        with mock.patch.object(type(ctl.PROVIDER), "account", side_effect=ctl.ProviderError("timed out")):
+            code, msg, _ = self.post("key", id="provider", key="new-key-1234")
+        self.assertEqual((code, "Try again" in msg), (400, True))
+        self.assertEqual(self.key.read_text(), "fake")
+
+    def test_a_rented_gpu_keeps_a_key_that_can_end_it(self):
+        self.worker_on()
+        self.assertEqual(self.post("key", id="provider", remove=True)[0], 400)
+        mine = self.cloud.instances.pop("w1")                   # the new key's account does not have this machine
+        code, msg, _ = self.post("key", id="provider", key="new-key-1234")
+        self.assertEqual((code, "another account" in msg), (400, True))
+        self.assertEqual(self.key.read_text(), "fake")
+        self.cloud.instances["w1"] = mine                       # a new key of the same account is fine
+        self.assertEqual(self.post("key", id="provider", key="new-key-1234")[0], 200)
+        self.assertIsNotNone(ctl.effective_balance())
+
+    def test_removing_the_key(self):
+        self.assertEqual(self.post("key", id="provider")[0], 400)      # only when asked to
+        self.assertEqual(self.post("key", id="provider", remove=True)[0], 200)
+        self.assertFalse(ctl.PROVIDER.key_present())
+
+    def test_model_site_tokens(self):
+        refuse = ctl.urllib.error.HTTPError("u", 401, "no", {}, None)
+        with mock.patch.object(ctl.urllib.request, "urlopen", side_effect=refuse):
+            self.assertEqual(self.post("key", id="hf", key="hf_wrong_token")[0], 400)
+        self.assertEqual(ctl.secret("hf_token"), "")
+        with mock.patch.object(ctl.urllib.request, "urlopen", side_effect=OSError("down")):
+            code, msg, _ = self.post("key", id="hf", key="hf_some_token")
+        self.assertEqual((code, "could not check" in msg), (200, True))
+        self.assertEqual(ctl.secret("hf_token"), "hf_some_token")
+
+    def test_a_removed_token_also_leaves_the_running_gpu(self):
+        (ctl.SECRETS / "hf_token").write_text("hf_some_token")
+        self.worker_on()
+        did = []
+        with mock.patch.object(ctl, "wipe_secrets", lambda st: did.append(("wipe", ctl.secret("hf_token")))), \
+                mock.patch.object(ctl, "push_secrets", lambda st: did.append(("push", ctl.secret("hf_token")))):
+            self.assertEqual(self.post("key", id="hf", remove=True)[0], 200)
+        self.assertEqual(did, [("wipe", "hf_some_token"), ("push", "")])
+
+    def test_limits(self):
+        self.assertEqual(self.post("limits", max_price=1.25, max_hours=4)[0], 200)
+        self.assertEqual((ctl.C["max_price"], ctl.C["max_hours"]), (125, 4))
+        ctl.C.update(max_price=1, max_hours=1)
+        ctl.init_state()                                        # after a restart
+        self.assertEqual((ctl.C["max_price"], ctl.C["max_hours"]), (125, 4))
+        for bad in ({"max_price": 0}, {"max_price": "x"}, {"max_price": "nan"}, {"max_hours": -1}, {"max_hours": 1e9}, {"floor": 1},
+                    {"max_price": 2, "max_hours": None}):
+            self.assertEqual(self.post("limits", **bad)[0], 400, bad)
+        self.assertEqual((ctl.C["max_price"], ctl.C["max_hours"]), (125, 4))
+
+    def test_a_lower_price_limit_shows_at_once(self):
+        ctl.offers(refresh=True)
+        ctl.set_state(gpu_choice="cheapest")
+        self.assertEqual(ctl.chosen_offer()["name"], "rtxpro6000.1")       # $1.95
+        self.post("limits", max_price=1.5)
+        self.assertIsNone(ctl.chosen_offer())
+
+    def test_the_session_limit_from_the_page_ends_the_gpu(self):
+        self.worker_on(rented_at=time.time() - 2 * 3600)
+        self.assertEqual(self.post("limits", max_hours=1)[0], 200)
+        ctl.guard_tick()
+        self.assertEqual(self.cloud.terminated, ["w1"])
+
+    def test_changing_the_password(self):
+        other = self.login()
+        self.assertEqual(self.post("password", current="wrong", new="a new password")[0], 400)
+        for bad in ("short", " starts with a space", "two\nlines here", None, 12345678):
+            self.assertEqual(self.post("password", current="correct horse", new=bad)[0], 400, bad)
+        code, _, cookie = self.post("password", current="correct horse", new="a new password")
+        self.assertEqual(code, 200)
+        self.assertEqual(self.call("GET", "/api/settings", Cookie=other)[0], 401)
+        self.assertEqual(self.call("GET", "/api/settings", Cookie=cookie.split(";")[0])[0], 200)
+        self.assertEqual(ctl.PASSWORD_FILE.stat().st_mode & 0o777, 0o600)
+
+    def test_what_cloudrift_really_answers_to_a_wrong_key(self):
+        """The whole way, with its answer of 2026-12-15: HTTP 403 and the first 15 characters of the key."""
+        self.doCleanups()
+        ctl.PROVIDER.__dict__.pop("api", None)                  # the real api(), not the fake one
+        real = ctl.urllib.request.urlopen
+
+        def answer(req, timeout=None):
+            if "cloudrift" not in req.full_url:
+                return real(req, timeout=timeout)
+            raise ctl.urllib.error.HTTPError("u", 403, "no", {}, io.BytesIO(b"API key cr-made-up-key- not found"))
+        with mock.patch.object(ctl.urllib.request, "urlopen", answer):
+            code, msg, _ = self.post("key", id="provider", key="cr-made-up-key-0123456789")
+            self.assertEqual((code, "does not accept" in msg), (400, True), msg)
+            with self.assertRaises(ctl.ApiKeyRefused) as e:
+                ctl.PROVIDER.with_key("cr-made-up-key-0123456789").account()
+        self.assertNotIn("made-up", str(e.exception))
+        self.assertEqual(self.key.read_text(), "fake")
 
 
 class ModelDownloads(unittest.TestCase):

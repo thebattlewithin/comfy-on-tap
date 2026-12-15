@@ -41,8 +41,17 @@ button.big.off { background: var(--err); }
 .muted { color: var(--muted); }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 [hidden] { display: none !important; }
-#login { max-width: 460px; margin: 40px auto; }
+#login, #choose { max-width: 460px; margin: 40px auto; }
 input[type=password] { flex: 1; min-width: 160px; }
+.set form { margin: 0; }
+.set label { display: block; font-weight: 600; margin-bottom: 4px; }
+.set .row label { display: inline; font-weight: 400; margin: 0; }
+.set p { margin: 8px 0; }
+.set ol { margin: 8px 0 14px; padding-left: 20px; } .set ol li { margin: 4px 0; }
+#limits .row { flex-wrap: nowrap; }
+.set .said { min-height: 1.45em; margin: 8px 0 0; } .set .said.ok { color: var(--on); } .set .said.bad { color: var(--err); }
+.set .state { font-weight: 400; color: var(--muted); } .set .state.yes { color: var(--on); }
+.set hr { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }
 input[type=number], input[type=search], input[type=password] { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--ink); }
 input[type=number] { width: 80px; }
 input[type=search] { flex: 1; min-width: 160px; }
@@ -88,19 +97,106 @@ button.icon.spin svg { animation: spin .8s linear infinite; }
     <span id="phase" class="badge">…</span>
     <span style="flex:1"></span>
     <a id="comfyLink" href="#" target="_blank" rel="noopener">Open ComfyUI ↗</a>
+    <button id="settingsBtn" type="button" hidden>Settings</button>
     <button id="logout" type="button">Log out</button>
   </header>
 
   <form id="login" class="card" hidden>
     <h2>Log in</h2>
-    <p class="muted" style="margin-top:0">The password is in <code>data/controller/secrets/panel_password</code> on the server.</p>
+    <p id="pwFirst" style="margin-top:0" hidden>First time here? The password is <b>Gustaf</b>. You choose your own right after.</p>
+    <p id="pwWhere" class="muted" style="margin-top:0">Forgot the password? It is in <code>data/controller/secrets/panel_password</code> on the server.</p>
     <div class="row">
       <input id="pw" type="password" autocomplete="current-password" aria-label="Control panel password" placeholder="Control panel password">
       <button type="submit">Log in</button>
     </div>
   </form>
 
+  <form id="choose" class="card set" hidden>
+    <h2>Choose your password</h2>
+    <p style="margin-top:0">This page can spend your money, so it needs a password that only you know. <b>Gustaf</b> stops working now.</p>
+    <input type="text" autocomplete="username" value="comfy-on-tap" hidden>
+    <label for="chNew">New password</label>
+    <div class="row"><input id="chNew" type="password" autocomplete="new-password" required></div>
+    <label for="chAgain" style="margin-top:10px">The same again</label>
+    <div class="row"><input id="chAgain" type="password" autocomplete="new-password" required></div>
+    <p class="muted" id="chHint"></p>
+    <button type="submit">Save and continue</button>
+    <div class="said" role="status"></div>
+  </form>
+
   <div id="banner" class="banner"></div>
+
+  <div class="grid set" id="settingsView" hidden>
+    <section class="card wide" id="welcome" hidden>
+      <h2>Welcome</h2>
+      <b>One thing is missing: the key that lets this server rent a GPU for you.</b>
+      <ol>
+        <li>Open <a id="keyUrl" target="_blank" rel="noopener"></a>, create an account and add some balance. Add only as much as you are prepared to spend.</li>
+        <li>Create an API key there. Make one just for this, so you can cancel it on its own.</li>
+        <li>Copy it, paste it below and press <b>Check and save</b>.</li>
+      </ol>
+      <div class="muted">Saving the key costs nothing. A GPU is only rented when you press Turn on.</div>
+    </section>
+
+    <section class="card">
+      <h2>GPU account</h2>
+      <form data-key="provider">
+        <label for="k-provider"><span data-name></span> API key <span class="state" data-state></span></label>
+        <div class="row"><input id="k-provider" type="password" autocomplete="off" spellcheck="false" placeholder="Paste the key here">
+          <button type="submit">Check and save</button><button type="button" data-remove hidden>Remove</button></div>
+        <p class="muted">It is checked first and then kept on your server. It is never shown again, here or anywhere else.</p>
+        <div class="said" role="status"></div>
+      </form>
+      <p class="muted" id="plain" style="color:var(--warn)" hidden>This page is not encrypted (http). Enter keys and passwords only on a home network or VPN you trust.</p>
+    </section>
+
+    <section class="card">
+      <h2>Spending limits</h2>
+      <form id="limits">
+        <div class="row"><label for="maxPrice">Auto choices pay at most $</label><input id="maxPrice" type="number" step="0.01" required><span>per hour</span></div>
+        <p class="muted">A GPU that you pick yourself from the list can cost more.</p>
+        <div class="row"><label for="maxHours">Turn off after at most</label><input id="maxHours" type="number" step="0.5" required><span>hours</span></div>
+        <p class="muted">0 means no time limit.</p>
+        <button type="submit">Save limits</button>
+        <div class="said" role="status"></div>
+      </form>
+      <p class="muted" style="margin-bottom:0">The low-balance cutoff and the idle guard are on the main page.</p>
+    </section>
+
+    <section class="card">
+      <h2>Model sites (optional)</h2>
+      <p class="muted" style="margin-top:0">Only needed for models you have to log in for. These tokens are copied to the GPU machine while it is on.</p>
+      <form data-key="hf">
+        <label for="k-hf"><span data-name></span> token <span class="state" data-state></span></label>
+        <div class="row"><input id="k-hf" type="password" autocomplete="off" spellcheck="false" placeholder="Paste the token here">
+          <button type="submit">Check and save</button><button type="button" data-remove hidden>Remove</button></div>
+        <p class="muted"><a data-url target="_blank" rel="noopener">Get one ↗</a> A token that can only read is enough.</p>
+        <div class="said" role="status"></div>
+      </form>
+      <hr>
+      <form data-key="civitai">
+        <label for="k-civitai"><span data-name></span> token <span class="state" data-state></span></label>
+        <div class="row"><input id="k-civitai" type="password" autocomplete="off" spellcheck="false" placeholder="Paste the token here">
+          <button type="submit">Check and save</button><button type="button" data-remove hidden>Remove</button></div>
+        <p class="muted"><a data-url target="_blank" rel="noopener">Get one ↗</a> It is near the bottom of your account page, under API keys.</p>
+        <div class="said" role="status"></div>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>Password of this page</h2>
+      <form id="pwForm">
+        <input type="text" autocomplete="username" value="comfy-on-tap" hidden>
+        <label for="pwOld">Current password</label>
+        <div class="row"><input id="pwOld" type="password" autocomplete="current-password" required></div>
+        <label for="pwNew" style="margin-top:10px">New password</label>
+        <div class="row"><input id="pwNew" type="password" autocomplete="new-password" required></div>
+        <p class="muted" id="pwHint"></p>
+        <button type="submit">Change password</button>
+        <div class="said" role="status"></div>
+      </form>
+    </section>
+  </div>
 
   <div class="grid" id="main" hidden>
     <section class="card">
@@ -208,14 +304,28 @@ const clock = (s) => { s = Math.max(0, Math.round(s || 0)); return `${Math.floor
 const when = (t) => t ? new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "—";
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 let loggedIn = false;
-function showLogin(needed) {
+function showLogin(needed, s) {
+  $("pwFirst").hidden = !s.first_password;
+  $("pwWhere").hidden = !!s.first_password;
+  $("choose").hidden = !s.choose_password;
+  if (s.choose_password) $("chHint").textContent = `At least ${s.min_password} characters.`;
   const was = loggedIn;
   loggedIn = !needed;
-  $("login").hidden = !needed;
-  $("main").hidden = $("logout").hidden = $("comfyLink").hidden = needed;
+  $("login").hidden = !needed || !!s.choose_password;
+  $("logout").hidden = $("comfyLink").hidden = $("settingsBtn").hidden = needed;
+  showView();
   if (needed) $("banner").className = "banner";
   if (loggedIn && !was) start();
 }
+// Two views behind one login: the panel, and the settings at #settings. Without a key there is nothing to do in the panel yet.
+let sentToSettings = false;
+const inSettings = () => location.hash === "#settings";
+function showView() {
+  $("main").hidden = !loggedIn || inSettings();
+  $("settingsView").hidden = !loggedIn || !inSettings();
+  $("settingsBtn").textContent = inSettings() ? "← Back to the panel" : "Settings";
+}
+addEventListener("hashchange", () => { showView(); if (loggedIn && inSettings()) loadSettings(); scrollTo(0, 0); });
 let S = null, templates = [], selected = new Set();
 try { selected = new Set(JSON.parse(localStorage.getItem("preload") || "[]")); } catch {}
 
@@ -248,11 +358,13 @@ function kv(el, rows) { el.innerHTML = rows.filter(Boolean).map(([k, v]) => `<dt
 
 function render(s) {
   const p = s.phase;
-  showLogin(!!s.login_required);
+  showLogin(!!s.login_required, s);
   $("phase").textContent = { on: "ON", off: "OFF", starting: "STARTING", stopping: "STOPPING", error: "SETUP FAILED" }[p] || p;
   $("phase").className = "badge b-" + p;
   if (s.login_required) { S = null; return; }
   S = s;
+  if (!s.api_key_present && !sentToSettings && !inSettings()) location.hash = "#settings";
+  sentToSettings = true;
   $("comfyLink").href = s.config.comfy_public_url;
   const g = s.progress;
   $("detail").textContent = g ? `Step ${g.step} of ${g.steps.length}: ${g.name}` : s.detail || "";
@@ -290,7 +402,8 @@ function render(s) {
 
   const ban = $("banner");
   const lowNow = b.effective_cents != null && b.effective_cents < b.floor_cents;
-  if (!s.api_key_present) { ban.className = "banner show error"; ban.textContent = `No ${s.provider.label} API key on the server yet. See README → Install.`; }
+  if (!s.api_key_present && inSettings()) ban.className = "banner";        // the page itself says it
+  else if (!s.api_key_present) { ban.className = "banner show error"; ban.innerHTML = `No ${esc(s.provider.label)} API key yet. <a href="#settings">Add it in the settings</a> to rent a GPU.`; }
   else if (lowNow) { ban.className = "banner show error"; ban.textContent = `Balance ${money(b.effective_cents)} is below ${money(b.floor_cents)}: the GPU cannot be turned on until you top up or lower the cutoff.`; }
   else if (b.effective_cents != null && b.effective_cents < b.warn_cents) { ban.className = "banner show warn"; ban.textContent = `Balance is low (${money(b.effective_cents)}). The worker is terminated automatically before it reaches ${money(b.floor_cents)}.`; }
   else ban.className = "banner";
@@ -522,8 +635,80 @@ $("login").onsubmit = async (e) => {
   await post("/api/login", { password: $("pw").value });
   $("pw").value = "";
 };
+// ---- settings
+async function loadSettings() {
+  let j;
+  try { j = await (await fetch("/api/settings")).json(); } catch { return; }
+  if (!j.keys) return;
+  for (const k of j.keys) {
+    const f = document.querySelector(`[data-key="${k.id}"]`), state = f.querySelector("[data-state]"), link = f.querySelector("[data-url]");
+    f.querySelector("[data-name]").textContent = k.label;
+    state.textContent = k.set ? "✓ saved" : "not set";
+    state.className = "state" + (k.set ? " yes" : "");
+    f.querySelector("[data-remove]").hidden = !k.set;
+    f.querySelector("input").placeholder = k.set ? "Paste a new one to replace it" : k.id === "provider" ? "Paste the key here" : "Paste the token here";
+    if (link) link.href = k.url;
+    if (k.id === "provider") {
+      $("welcome").hidden = k.set;
+      $("keyUrl").href = k.url; $("keyUrl").textContent = `the ${k.label} console`;
+    }
+  }
+  for (const [id, key] of [["maxPrice", "max_price"], ["maxHours", "max_hours"]]) {
+    const l = j.limits[key], el = $(id);
+    el.min = l.min; el.max = l.max;
+    if (!el.dataset.typed) el.value = key === "max_price" ? l.value.toFixed(2) : l.value;
+  }
+  $("pwHint").textContent = `At least ${j.min_password} characters. Everybody else is logged out, and comfy-tap needs a new login.`;
+}
+async function saveSetting(form, path, body) {          // the answer stays next to the form, so it can be read in peace
+  const said = form.querySelector(".said"), buttons = [...form.querySelectorAll("button")];
+  said.className = "said muted"; said.textContent = "Checking…";
+  buttons.forEach((b) => (b.disabled = true));
+  let j = {};
+  try {
+    const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Comfy-On-Tap": "1" }, body: JSON.stringify(body) });
+    j = await r.json();
+  } catch { j = { ok: false, message: "The server did not answer. Try again." }; }
+  buttons.forEach((b) => (b.disabled = false));
+  said.className = "said " + (j.ok ? "ok" : "bad"); said.textContent = j.message || "Failed";
+  if (j.ok) { form.querySelectorAll("input").forEach((i) => delete i.dataset.typed); if (loggedIn) loadSettings(); }
+  refresh();
+  return j.ok;
+}
+document.querySelectorAll("form[data-key]").forEach((f) => {
+  const input = f.querySelector("input"), id = f.dataset.key;
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    if (await saveSetting(f, "/api/settings/key", { id, key: input.value })) { input.value = ""; if (id === "provider") refreshOffers(); }
+  };
+  f.querySelector("[data-remove]").onclick = async () => {
+    const name = f.querySelector("[data-name]").textContent;
+    if (await ask(`Remove the ${name} ${id === "provider" ? "key? No GPU can be rented until you add one again." : "token?"}`, "Remove", true)) saveSetting(f, "/api/settings/key", { id, remove: true });
+  };
+});
+["maxPrice", "maxHours"].forEach((id) => $(id).addEventListener("input", (e) => (e.target.dataset.typed = "1")));
+$("limits").onsubmit = async (e) => {
+  e.preventDefault();
+  const hours = Number($("maxHours").value), up = S?.instance ? S.instance.uptime_s / 3600 : 0;
+  if (hours && up > hours && !(await ask(`The GPU has been on for ${dur(up * 3600)}, so this limit turns it off now.`, "Save and turn off", true))) return;
+  saveSetting(e.target, "/api/settings/limits", { max_price: Number($("maxPrice").value), max_hours: hours });
+};
+$("pwForm").onsubmit = async (e) => {
+  e.preventDefault();
+  if (await saveSetting(e.target, "/api/settings/password", { current: $("pwOld").value, new: $("pwNew").value })) $("pwOld").value = $("pwNew").value = "";
+};
+$("choose").onsubmit = async (e) => {
+  e.preventDefault();
+  const a = $("chNew"), b = $("chAgain"), said = e.target.querySelector(".said");
+  if (a.value !== b.value) { said.className = "said bad"; said.textContent = "The two are not the same."; return; }
+  if (await saveSetting(e.target, "/api/settings/password", { current: "Gustaf", new: a.value })) a.value = b.value = "";
+};
+$("settingsBtn").onclick = () => (location.hash = inSettings() ? "" : "#settings");
+$("plain").hidden = location.protocol === "https:" || ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+
 $("logout").onclick = () => post("/api/logout");
 async function start() {          // runs after each login
+  if (inSettings()) loadSettings();
   refreshOffers(); refreshLog();
   try { const j = await (await fetch("/api/templates")).json(); templates = (j.templates || []).sort((a, b) => (b.date || "").localeCompare(a.date || "")); renderTemplates(); }
   catch { $("tplList").innerHTML = '<div class="muted" style="padding:10px">Templates are not available (is the ComfyUI container up?).</div>'; }

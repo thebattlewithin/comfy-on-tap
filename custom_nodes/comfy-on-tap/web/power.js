@@ -209,7 +209,7 @@ function render() {
     ${S.progress ? progressHtml(S.progress) : ""}
     <div class="ontap-rows">${rows.map(([k, v]) => `<div class="k">${esc(k)}</div><div>${v}</div>`).join("")}</div>
     ${gpuSel}
-    ${!S.api_key_present ? `<div class="ontap-warn">No ${esc(S.provider.label)} API key on the server yet (see README).</div>` : ""}
+    ${!S.api_key_present ? `<div class="ontap-warn">No ${esc(S.provider.label)} API key yet. Add it in the control panel, under Settings.</div>` : ""}
     ${lowBlock ? `<div class="ontap-warn">Balance below ${money(b.floor_cents)}: top up or lower the cutoff to turn the GPU on.</div>` : ""}
     <div class="ontap-btns">
       ${p === "off" ? `<button data-a="on" class="primary" ${lowBlock || !S.api_key_present || !S.offer ? "disabled" : ""}>Turn on</button>` : ""}
@@ -256,6 +256,11 @@ async function switchGpu(g) {
 // ComfyUI has no login of its own, so the parts that cost money ask for the control panel password.
 // Logging in here also logs in to the control panel on the same host name, and the other way round.
 function renderLogin() {
+  if (S.first_password) {           // nothing opens until the owner has chosen a password, and that is done in the panel
+    pop.innerHTML = `<div>Almost ready. Open the control panel once to choose your password and add your API key.</div>
+      <div class="ontap-btns"><a href="${esc(panelUrl)}" target="_blank" rel="noopener">Control panel ↗</a></div>`;
+    return;
+  }
   if (pop.querySelector(".ontap-login")) return;   // keep what is being typed
   pop.innerHTML = `
     <form class="ontap-login">

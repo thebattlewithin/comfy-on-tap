@@ -82,6 +82,8 @@ def get(path):
         j = json.loads(e.read() or b"{}")
         if e.code != 401:
             sys.exit(j.get("error") or "HTTP %d" % e.code)
+    if j.get("first_password"):
+        sys.exit("First open %s in a browser and choose your own password. Then run: comfy-tap login %s" % (CTL, CTL))
     if j.get("login_required"):
         sys.exit("Not logged in, or the password changed. Run: comfy-tap login %s" % CTL)
     return j
@@ -132,7 +134,7 @@ def status():
     if s["phase"] == "on":
         print("idle       %.0f of %s min" % (s["idle"]["idle_for_s"] / 60, s["idle"]["minutes"]))
     if not s["api_key_present"]:
-        print("NOTE       no %s API key on the server yet (see README)" % s["provider"]["label"])
+        print("NOTE       no %s API key yet: add it under Settings in the control panel" % s["provider"]["label"])
     for a in (s.get("alerts") or [])[-3:]:
         print("alert      [%s] %s: %s" % (a["level"], a["title"], a["text"]))
 

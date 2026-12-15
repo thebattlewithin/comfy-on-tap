@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Installs or updates comfy-on-tap on this server. Safe to run again: it keeps your settings, key and password.
 #
-#   ./setup.sh             first run: asks for an address and your CloudRift API key; then builds and starts
+#   ./setup.sh             first run: asks for an address; then builds and starts
 #   ./setup.sh prepare     the same, but stops before building and starting the containers
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -39,11 +39,6 @@ mkdir -p "$data"/controller/{state,logs} "$data"/comfy/{custom_nodes,user,input,
 mkdir -p "$data"/controller/{secrets,ssh}
 chmod 700 "$data"/controller/{secrets,ssh}
 
-key="$data/controller/secrets/cloudrift_api_key"
-if [ ! -s "$key" ]; then
-  read -r -s -p "CloudRift API key (not shown; Enter to add it later): " answer || echo "no answer (not in a terminal?); put the key in $key later"; echo
-  if [ -n "$answer" ]; then (umask 077; printf '%s\n' "$answer" > "$key"); echo "saved to $key"; fi
-fi
 [ "${1:-}" != prepare ] || { echo "prepared; run ./setup.sh to build and start"; exit 0; }
 
 running="$(docker compose ps -q)"
@@ -56,7 +51,11 @@ for _ in $(seq 30); do [ -s "$pw" ] && break; sleep 1; done
 echo
 echo "ComfyUI:        $(sed -n 's/^COMFY_PUBLIC_URL=//p' config.env)"
 echo "Control panel:  $(sed -n 's/^CONTROLLER_PUBLIC_URL=//p' config.env)"
-echo "Password:       in $pw"
+if [ "$(cat "$pw" 2>/dev/null)" = Gustaf ]; then
+  echo "Password:       Gustaf   (only for the first login: open the control panel now and choose your own)"
+else
+  echo "Password:       in $pw"
+fi
 if [ -z "$running" ]; then
   echo
   echo "ComfyUI still needs a few minutes for its first start, and its page does not open until then."

@@ -9,8 +9,8 @@ terminated, so you stop paying.
 
 ```
  your computer (browser)          your server (Docker, no GPU)                   CloudRift (rented on demand)
- ┌──────────────────┐           ┌───────────────────────────────────┐   SSH    ┌──────────────────────────┐
- │ ComfyUI          │──:8188──► │ ComfyUI (CPU)                     │  tunnel  │ GPU VM                   │
+ ┌──────────────────┐   :8188   ┌───────────────────────────────────┐   SSH    ┌──────────────────────────┐
+ │ ComfyUI          │─────────► │ ComfyUI (CPU)                     │  tunnel  │ GPU VM                   │
  │ control panel    │──:8190──► │  ├ bridge: Run ─► GPU, results ◄─ │◄───────► │ ComfyUI, models, the same│
  └──────────────────┘           │  └ power button                   │ (no open │ custom nodes             │
                                 │ controller: rents, sets up,       │  ports)  └──────────────────────────┘
@@ -83,14 +83,27 @@ cd comfy-on-tap
 ./setup.sh
 ```
 
-The script asks for the address to listen on and for your API key, then builds and starts two containers. At the end it shows the
-addresses and where your control panel password is. To read it:
+The script asks for the address to listen on, then builds and starts two containers. At the end it shows the addresses.
 
-```bash
-cat data/controller/secrets/panel_password
-```
+Then **open the control panel right away**:
 
-To choose your own password, put it in that file. It applies at once and logs everybody out.
+1. Log in with the password **Gustaf**. It only works for this first login.
+2. Choose your own password. Until you do, nothing else opens, for anybody.
+3. Add your CloudRift API key. The page explains where to get one, checks it and saves it.
+
+### Settings
+
+The **Settings** button in the control panel has:
+
+| Setting | What it does |
+|---|---|
+| CloudRift API key | Needed to rent a GPU. It is checked before it is saved and never shown again. While a GPU is on, only a key of the same account is accepted, because another one could not turn it off |
+| Spending limits | The highest price per hour for the **Auto** choices, and the longest time a GPU may stay on |
+| Hugging Face and Civitai tokens | Only for models you have to log in for |
+| Password | Changes the control panel password and logs everybody else out |
+
+What you save there is used instead of `config.env`, which has the rest of the settings. Forgot the password? It is in
+`data/controller/secrets/panel_password` on the server. You can also put a new one there; it applies at once.
 
 ## Use
 
@@ -162,7 +175,7 @@ normally.
 `worker/worker-nodes.txt`. Two popular packs (VideoHelperSuite and KJNodes) are fetched from GitHub on the first start; remove them
 from the list if you do not want them.
 
-**Gated models:** put a Hugging Face or Civitai token in `data/controller/secrets/hf_token` or `civitai_token`.
+**Gated models:** add a Hugging Face or Civitai token under **Settings** in the control panel.
 
 **Settings** are in `config.env`, with an explanation of each. Run `./setup.sh` after a change.
 
@@ -181,9 +194,10 @@ alerts as notifications.
 
 ## Security
 
-- **Use it on a private network or VPN only. Do not open its ports to the internet.** Traffic is plain HTTP.
-- **The password protects everything that spends money**: turning the GPU on, choosing it, holding it, changing the cutoff. It also hides the
-  balance and the log.
+- **Use it on a private network or VPN only. Do not open its ports to the internet.** Traffic is plain HTTP, also the keys and
+  passwords you type on the Settings page.
+- **The password protects everything that spends money**: turning the GPU on, choosing it, holding it, changing the cutoff and the
+  settings. It also hides the balance and the log.
 - **ComfyUI itself has no login.** Anyone who can reach port 8188 can see and change workflows and, *while the GPU is on*, run
   jobs on it, which also keeps the idle guard from ending the session.
 - Custom nodes are code that runs on your server and on the GPU machine. Install only ones you trust.

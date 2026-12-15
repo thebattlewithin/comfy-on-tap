@@ -15,9 +15,11 @@ Rules that protect the user's money:
   * `machines()` must list every machine that may cost money, with its tags: that is how a lost one is found and ended.
   * `terminate()` must end the billing. If a company keeps charging for a stopped machine, delete it instead.
   * Raise ProviderError when the company cannot be reached or says no. Never return a guess.
+  * Get the key from self.api_key() on every call, and keep it out of error messages: they are logged and shown.
 
 Money is in cents (US dollars). Standard library only.
 """
+import copy
 import dataclasses
 import importlib
 import re
@@ -26,6 +28,18 @@ import typing
 
 class ProviderError(Exception):
     """The company could not be reached, or refused the request."""
+
+
+class ApiKeyRefused(ProviderError):
+    """The company does not accept the API key. account() raises this, so the settings page can say so."""
+
+
+def hide_key(text, key):
+    """Takes an API key out of a company's answer, also when only the beginning of it is repeated."""
+    for n in range(len(key), 3, -1):
+        if key[:n] in text:
+            return text.replace(key[:n], "(key hidden)")
+    return text
 
 
 @dataclasses.dataclass
@@ -78,8 +92,14 @@ class Base:
         except OSError:
             key = ""
         if not key:
-            raise ProviderError(f"no {self.label} API key in {f} (see README: Install)")
+            raise ProviderError(f"no {self.label} API key yet: add it under Settings in the control panel")
         return key
+
+    def with_key(self, key):
+        """The same provider with another API key, to try a key before it is saved."""
+        other = copy.copy(self)
+        other.api_key = lambda: key
+        return other
 
     def key_present(self):
         try:

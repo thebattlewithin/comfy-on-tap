@@ -11,7 +11,7 @@ import re
 import urllib.error
 import urllib.request
 
-from providers import Account, Base, Machine, ProviderError
+from providers import Account, ApiKeyRefused, Base, Machine, ProviderError, hide_key
 
 API = "https://api.cloudrift.ai/api/v1"
 FALLBACK_IMAGE = ("https://storage.googleapis.com/cloudrift-vm-disks/disks/github/"
@@ -46,14 +46,16 @@ class Provider(Base):
     def api(self, path, data, auth=True, timeout=60):
         body = json.dumps({"version": "~upcoming", "data": data}).encode()
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        if auth:
-            headers["X-API-Key"] = self.api_key()
+        key = self.api_key() if auth else ""
+        if key:
+            headers["X-API-Key"] = key
         req = urllib.request.Request(API + path, data=body, method="POST", headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 raw = r.read()
         except urllib.error.HTTPError as e:
-            raise ProviderError(f"{path}: HTTP {e.code}: {e.read().decode(errors='replace')[:500]}")
+            text = hide_key(e.read().decode(errors="replace"), key)       # "API key ... not found" has its first 15 characters
+            raise (ApiKeyRefused if e.code in (401, 403) and path == "/account/info" else ProviderError)(f"{path}: HTTP {e.code}: {text[:500]}")
         except (urllib.error.URLError, OSError) as e:
             raise ProviderError(f"{path}: {getattr(e, 'reason', e)}")
         if not raw:
