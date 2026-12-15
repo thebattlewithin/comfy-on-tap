@@ -7,7 +7,7 @@
 
   comfy-tap status        state, worker, balance, idle guard
   comfy-tap gpus          the GPUs free right now, fresh from the provider (* = the current choice)
-  comfy-tap gpu CHOICE    pick one: a NAME|DATACENTER from `gpus`, auto (GPU_MATCH), or cheapest
+  comfy-tap gpu CHOICE    pick one: a NAME|DATACENTER from `gpus`, auto (GPU_MATCH), or cheapest (best value)
   comfy-tap on [TEMPLATE ...]   rent and set up the worker (optionally preload template models)
   comfy-tap switch        during a slow start: move to the better GPU that `status` suggests
   comfy-tap off           terminate the worker
@@ -234,7 +234,7 @@ def main():
         mark = lambda k: "*" if s["gpu_choice"] == k else " "
         offers = s.get("offers") or []             # only what can be rented now
         if any(o.get("cheap_ok") for o in offers):
-            print("%s cheapest   Auto: cheapest available" % mark("cheapest"))
+            print("%s cheapest   Auto: best value" % mark("cheapest"))
         if any(o.get("auto_ok") for o in offers):
             print("%s auto       Auto: %s" % (mark("auto"), s["config"]["gpu_match"]))
         if s.get("offer") and s["gpu_choice"] in ("auto", "cheapest"):

@@ -700,6 +700,11 @@ class Choosing(Base):
         ctl.RT.need = {**need(60, 40), "at": time.time() - 3601}
         self.assertEqual(self.shown(), "small")
 
+    def test_place_names(self):
+        for dc, place in (("eu_west_nl_am_1", "Netherlands"), ("eu-west-uk-lo-4", "UK"), ("na_west_us_gr_1", "US West"),
+                          ("usny01_a01", "New York, US"), ("mars_1", "mars_1")):
+            self.assertEqual(ctl.PROVIDER.place(dc), place)
+
     def test_more_than_one_datacenter_in_one_place(self):
         self.market.append(offer("small", "ap-east-tw-2", 26, 16))
         ctl.offers(refresh=True)

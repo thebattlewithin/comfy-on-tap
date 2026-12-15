@@ -2496,7 +2496,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             o = chosen_offer()
             now = f" (now {o['brand']} {o['vram_gib']} GB, {money(o['cost_per_hour_cents'])}/h)" if o else ""
             return self._send(200, {"ok": True, "message": "GPU: " + (f"Auto: {C['gpu_match']}{now}" if choice == "auto"
-                                    else f"Auto: cheapest available{now}" if choice == "cheapest"
+                                    else f"Auto: best value{now}" if choice == "cheapest"
                                     else ("saved disk, " if o and o.get("disk_id") else "")
                                     + f"{o['brand']} {o['vram_gib']} GB, {money(o['cost_per_hour_cents'])}/h" if o
                                     else "a saved disk that is not available now" if choice.startswith("disk:")

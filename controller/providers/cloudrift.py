@@ -21,7 +21,8 @@ STATES = {"Initializing": "starting", "Active": "running", "Deactivating": "stop
 
 
 # CloudRift's datacenter names start with where they are, as far as that could be worked out (2026-12-13).
-PLACES = (("ap-east-tw", "Taiwan"), ("na_west_us", "US West"), ("usny", "New York, US"), ("ustx", "Texas, US"), ("eu-west-uk", "UK"))
+PLACES = (("ap-east-tw", "Taiwan"), ("na-west-us", "US West"), ("usny", "New York, US"), ("ustx", "Texas, US"), ("eu-west-uk", "UK"),
+          ("eu-west-nl", "Netherlands"))                # they write both eu-west and eu_west
 
 
 def parse_time(text):
@@ -80,7 +81,7 @@ class Provider(Base):
 
     # ------------------------------------------------------------------------- what can be rented
     def place(self, datacenter):
-        return next((name for start, name in PLACES if (datacenter or "").startswith(start)), datacenter)
+        return next((name for start, name in PLACES if (datacenter or "").replace("_", "-").startswith(start)), datacenter)
 
     def offers(self, gpu_count):
         """One per variant and datacenter. Volta and older (V100) only work with the image with the proprietary

@@ -182,6 +182,8 @@ no download link. By default they are downloaded while the GPU is being set up; 
 
 - **It recommends a GPU** (★): the cheapest on which every step of the workflow fits in the GPU's own memory. Otherwise part of a model spills over
   into the machine's normal memory, which works but is much slower. If a bigger one can hold all models at once, that is shown too.
+- **Auto: best value** rents the cheapest GPU that suits the workflow, so not always the cheapest in the list: one that would be slow for it, or where
+  setting up was slow last time, comes last. It never goes over your price limit.
 - A GPU that is **too small** shows about how much would spill over. One marked **disk too small** has no room for the models. GPUs like the
   V100 are marked **old** for newer kinds of models, which they run slowly.
 - All this is estimated from the file sizes, plus 2 GB of working room for images and 8 GB for video. Very large images, batches and long clips need

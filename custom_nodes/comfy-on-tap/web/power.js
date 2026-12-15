@@ -146,7 +146,7 @@ function needText(need, cents) {
 // Only what can be rented now is in the GPU list. When the saved choice is not, the list shows a prompt instead of quietly
 // showing another GPU, and turning on waits for a new choice.
 const diskSoon = (s) => s.now - (s.last_session?.ended || 0) < 180;
-const choiceName = (c, s) => (c === "auto" ? s.config.gpu_match : c === "cheapest" ? "cheapest GPU" : c.startsWith("disk:") ? "saved disk" : c.replace("|", " in "));
+const choiceName = (c, s) => (c === "auto" ? s.config.gpu_match : c === "cheapest" ? "best value" : c.startsWith("disk:") ? "saved disk" : c.replace("|", " in "));
 function whyNoOffer(s) {
   const c = s.gpu_choice, cap = money(s.config.max_price);
   if (s.offers_error) return `Could not load the GPU list: ${s.offers_error}`;
@@ -159,7 +159,7 @@ function whyNoOffer(s) {
 }
 function gpuOptions(s, label) {
   const list = (s.disks || []).filter((d) => d.free).map((d) => [`disk:${d.disk_id}`, diskLabel(d)]);
-  if (s.offers.some((o) => o.cheap_ok && o.fit !== "no")) list.push(["cheapest", "Auto: cheapest available"]);
+  if (s.offers.some((o) => o.cheap_ok && o.fit !== "no")) list.push(["cheapest", "Auto: best value"]);
   if (s.offers.some((o) => o.auto_ok && o.fit !== "no")) list.push(["auto", `Auto: ${s.config.gpu_match}`]);
   const star = s.recommend && !s.recommend.spill_gib ? s.recommend.choice : "";
   list.push(...s.offers.map((o) => [keyOf(o), (keyOf(o) === star ? "★ " : "") + label(o)]));
