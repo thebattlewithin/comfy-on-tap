@@ -41,29 +41,45 @@ if [ ! -f config.env ]; then
   case "$name" in *[!A-Za-z0-9.-]*) die "that is not a host name: $name";; esac
   tz="$(timezone)"
   sed -e "s|^BIND_IP=.*|BIND_IP=$ip|" \
-      -e "s|^COMFY_PUBLIC_URL=.*|COMFY_PUBLIC_URL=http://$name:8188|" \
-      -e "s|^CONTROLLER_PUBLIC_URL=.*|CONTROLLER_PUBLIC_URL=http://$name:8190|" \
+      -e "s|^COMFY_PUBLIC_URL=.*|COMFY_PUBLIC_URL=https://$name:8188|" \
+      -e "s|^CONTROLLER_PUBLIC_URL=.*|CONTROLLER_PUBLIC_URL=https://$name:8190|" \
       -e "s|^PUID=.*|PUID=$uid|" -e "s|^PGID=.*|PGID=$gid|" -e "s|^TZ=.*|TZ=$tz|" \
       config.env.example > config.env
   echo "wrote config.env"
 fi
+
+# https came later than the first versions. Who already had https addresses has a web server of their own in front: leave that alone.
+if ! grep -q '^HTTPS=' config.env; then
+  if grep -q '^COMFY_PUBLIC_URL="\{0,1\}https:' config.env; then https=0; else https=1; echo "The pages now use https. Your browser will warn once that it does not know the certificate."; fi
+  printf '\n# 1 = https with a certificate that setup.sh makes; 0 = plain http\nHTTPS=%s\n' "$https" >> config.env
+fi
+https="$(sed -n 's/^HTTPS=//p' config.env | tail -1)"
+case "$https" in 0) scheme=http;; 1) scheme=https;; *) die "HTTPS in config.env must be 0 or 1";; esac
+sed -e "s#^\(COMFY_PUBLIC_URL=\"\{0,1\}\)https\{0,1\}\(://[^/]*:8188\)#\1$scheme\2#" \
+    -e "s#^\(CONTROLLER_PUBLIC_URL=\"\{0,1\}\)https\{0,1\}\(://[^/]*:8190\)#\1$scheme\2#" config.env > config.env.new
+cat config.env.new > config.env; rm -f config.env.new
 ln -sfn config.env .env            # docker compose reads .env for the \${...} values in docker-compose.yml
 
 data="$(sed -n 's/^DATA_ROOT=//p' config.env)"
 [ -n "$data" ] || die "DATA_ROOT is empty in config.env"
 mkdir -p "$data"/controller/{state,logs} "$data"/comfy/{custom_nodes,user,input,models} "$data"/output
-mkdir -p "$data"/controller/{secrets,ssh}
-chmod 700 "$data"/controller/{secrets,ssh}
+mkdir -p "$data"/controller/{secrets,ssh,tls}
+chmod 700 "$data"/controller/{secrets,ssh,tls}
 if [ "$(id -u)" -eq 0 ]; then       # made by root just now, used by the containers' user
   owner="$(sed -n 's/^PUID=//p' config.env):$(sed -n 's/^PGID=//p' config.env)"
-  chown "$owner" "$data"/controller "$data"/controller/{state,logs,secrets,ssh} "$data"/comfy "$data"/comfy/{custom_nodes,user,input,models} "$data"/output
+  chown "$owner" "$data"/controller "$data"/controller/{state,logs,secrets,ssh,tls} "$data"/comfy "$data"/comfy/{custom_nodes,user,input,models} "$data"/output
 fi
 
 [ "${1:-}" != prepare ] || { echo "prepared; run ./setup.sh to build and start"; exit 0; }
 
 running="$(docker compose ps -q)"
 [ -n "$running" ] || echo "Building and starting. The first time this downloads a lot, so give it several minutes; it may pause on one line for a while."
-docker compose up -d --build --remove-orphans
+docker compose build
+print=""
+if [ "$https" = 1 ]; then
+  print="$(docker compose run --rm --no-deps -T controller python /app/cert.py)" || die "could not make the certificate for https: $print"
+fi
+docker compose up -d --remove-orphans
 # The code is mounted into the containers, so an update needs a restart; a first install does not.
 [ -z "$running" ] || docker compose restart
 pw="$data/controller/secrets/panel_password"
@@ -75,6 +91,9 @@ case "$(cat "$pw" 2>/dev/null)" in
   Gustav|Gustaf) echo "Password:       see https://github.com/thebattlewithin/comfy-on-tap#install. Open the control panel now and choose your own." ;;
   *) echo "Password:       in $pw" ;;
 esac
+if [ "$https" = 1 ]; then
+  echo "Certificate:    $(printf '%s\n' "$print" | sed -n 's/^fingerprint //p')"
+fi
 if [ -z "$running" ]; then
   echo
   echo "ComfyUI still needs a few minutes for its first start, and its page does not open until then."

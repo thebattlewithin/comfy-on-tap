@@ -1200,6 +1200,83 @@ class Settings(WebBase):
         self.assertEqual(self.key.read_text(), "fake")
 
 
+class Https(unittest.TestCase):
+    """The certificate that setup.sh makes, and a login cookie that never travels unencrypted."""
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("cert", ROOT / "controller" / "cert.py")
+        self.cert = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.cert)
+
+    def test_names(self):
+        env = {"COMFY_PUBLIC_URL": '"https://gpu.example:8188"', "CONTROLLER_PUBLIC_URL": "https://gpu.example:8190",
+               "ALLOWED_HOSTS": "Other.example, x/y,evil;rm", "BIND_IP": "192.168.1.20"}
+        self.assertEqual(self.cert.names(env), ["127.0.0.1", "192.168.1.20", "gpu.example", "localhost", "other.example"])
+
+    def test_kept_until_the_server_gets_another_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = pathlib.Path(d) / "tls"
+            self.assertFalse(self.cert.still_good(folder, ["localhost"]))
+            self.cert.make(folder, ["127.0.0.1", "localhost"])
+            self.assertTrue(self.cert.still_good(folder, ["localhost"]))
+            self.assertFalse(self.cert.still_good(folder, ["gpu.example", "localhost"]))
+            self.assertEqual((folder / "key.pem").stat().st_mode & 0o777, 0o600)
+            first = self.cert.fingerprint(folder)
+            self.assertEqual(len(first.split(":")), 32)
+            self.cert.make(folder, ["gpu.example", "localhost"])
+            self.assertNotEqual(self.cert.fingerprint(folder), first)
+
+    @unittest.skipIf("LibreSSL" in __import__("ssl").OPENSSL_VERSION, "the LibreSSL in Apple's Python cannot be this server")
+    def test_comfy_tap_talks_only_to_the_accepted_certificate(self):
+        import importlib.machinery
+        import ssl
+        import urllib.request
+        loader = importlib.machinery.SourceFileLoader("comfy_tap", str(ROOT / "client" / "comfy-tap"))
+        with mock.patch.object(sys, "dont_write_bytecode", True):
+            tap = importlib.util.module_from_spec(importlib.util.spec_from_loader("comfy_tap", loader))
+            loader.exec_module(tap)
+        got = []
+
+        class H(ctl.http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                got.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *a):
+                pass
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            for name in ("right", "wrong"):
+                self.cert.make(d / name, ["localhost"])
+            srv = ctl.Server(("127.0.0.1", 0), H)
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(d / "right" / "cert.pem", d / "right" / "key.pem")
+            srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            req = urllib.request.Request("https://127.0.0.1:%d/" % srv.server_address[1], headers={"Authorization": "Bearer secret"})
+            tap.CERT = d / "right" / "cert.pem"
+            self.assertEqual(tap.send(req, 10).read(), b"ok")
+            tap.CERT = d / "wrong" / "cert.pem"
+            with self.assertRaises(SystemExit) as e:
+                tap.send(req, 10)
+            self.assertIn("not the one you accepted", str(e.exception))
+            tap.CERT = d / "none"
+            with self.assertRaises(SystemExit):
+                tap.send(req, 10)
+        self.assertEqual(got, ["Bearer secret"])                   # the password went out once, to the right server
+
+    def test_cookie(self):
+        self.addCleanup(ctl.C.update, https=ctl.C["https"])
+        ctl.C["https"] = True
+        self.assertIn("; Secure", ctl.Handler._login_cookie(None)[0][1])
+        ctl.C["https"] = False
+        self.assertNotIn("Secure", ctl.Handler._login_cookie(None)[0][1])
+
+
 class ModelDownloads(unittest.TestCase):
     def test_only_safe_names_from_known_hosts(self):
         ok = {"directory": "loras", "name": "a.safetensors", "url": "https://huggingface.co/x/a.safetensors"}

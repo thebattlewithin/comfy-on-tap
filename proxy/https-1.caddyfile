@@ -1,0 +1,32 @@
+# HTTPS=1: both pages over https, with the certificate that controller/cert.py made. An http:// address on the same port is
+# sent on to https://, so old bookmarks keep working.
+{
+	admin off
+	persist_config off
+	auto_https off
+	default_sni localhost
+	fallback_sni localhost
+	servers {
+		protocols h1 h2
+		listener_wrappers {
+			http_redirect
+			tls
+		}
+	}
+	log {
+		level WARN
+	}
+}
+
+(page) {
+	tls /tls/cert.pem /tls/key.pem
+	import pages.caddyfile {args[0]}
+}
+
+https://:8188 {
+	import page comfy:8188
+}
+
+https://:8190 {
+	import page controller:8190
+}

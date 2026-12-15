@@ -62,4 +62,4 @@ launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 echo "installed: launchd job $LABEL (every 60 s), log $LOG"
 echo "command:   $HOME/.local/bin/comfy-tap  (status | on | off | hold | open | log | pull)"
-echo "next:      comfy-tap login http://YOUR-SERVER:8190    (needed for commands and notifications)"
+echo "next:      comfy-tap login https://YOUR-SERVER:8190    (needed for commands and notifications)"

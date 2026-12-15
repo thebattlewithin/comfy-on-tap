@@ -22,8 +22,6 @@ services:
       - ./controller:/app:ro
       - ./worker:/worker:ro
       - ${DATA_ROOT}/comfy/custom_nodes:/comfy/custom_nodes:ro
-    ports:
-      - "${BIND_IP}:8190:8190"        # control panel; the worker tunnel (8189) stays on the docker network
     networks: [comfy]
     stop_grace_period: 15s
     logging: {driver: json-file, options: {max-size: "20m", max-file: "3"}}
@@ -53,11 +51,29 @@ services:
       - ${DATA_ROOT}/comfy/models:/opt/ComfyUI/models      # models on the server (usually empty; they live on the worker)
       - ${DATA_ROOT}/output:/opt/ComfyUI/output            # results from the worker land here
       - ${DATA_ROOT}/controller/state:/state:ro
-    ports:
-      - "${BIND_IP}:8188:8188"
     networks: [comfy]
     depends_on: [controller]
     logging: {driver: json-file, options: {max-size: "20m", max-file: "3"}}
+
+  # The only door: both pages go through this web server, which adds https. The other two, and the worker tunnel (8189),
+  # can be reached on the docker network only.
+  proxy:
+    image: caddy:2.11.9-alpine
+    container_name: comfy-on-tap-proxy
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
+    working_dir: /proxy
+    command: caddy run --adapter caddyfile --config /proxy/https-${HTTPS:-1}.caddyfile
+    environment: {XDG_DATA_HOME: /tmp, XDG_CONFIG_HOME: /tmp}
+    volumes:
+      - ./proxy:/proxy:ro
+      - ${DATA_ROOT}/controller/tls:/tls:ro
+    ports:
+      - "${BIND_IP}:8188:8188"        # ComfyUI
+      - "${BIND_IP}:8190:8190"        # control panel
+    networks: [comfy]
+    depends_on: [controller, comfy]
+    logging: {driver: json-file, options: {max-size: "5m", max-file: "2"}}
 
 networks:
   comfy: {}

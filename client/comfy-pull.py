@@ -30,7 +30,7 @@ DEFAULTS = {
     "HOST": "",                       # user@server, reached with an SSH key
     "REMOTE_DIR": "comfy-on-tap/data/output",   # on the server; relative to the home folder, or absolute
     "DEST": "~/ComfyUI Exports",
-    "CONTROLLER": "",                 # http://server:8190
+    "CONTROLLER": "",                 # https://server:8190
     "SETTLE_SECONDS": "20",           # skip files changed in the last N seconds (still being written)
     "EXTENSIONS": "",                 # e.g. mp4,mov,webm,png  (empty = everything)
     "STRIP_PREFIX": "cloudrift/",     # the bridge saves worker outputs under output/cloudrift/
@@ -77,7 +77,9 @@ def check_alerts(c):
     seen_f = CONF_DIR / "alerts-seen.json"
     # /usr/bin/curl, not urllib: macOS Local Network privacy blocks python3 started by launchd from
     # reaching LAN hosts ("No route to host"); Apple's own binaries (curl, ssh) are exempt.
-    p = subprocess.run(["/usr/bin/curl", "-fsS", "-m", "8", "-K", "-", c["CONTROLLER"].rstrip("/") + "/api/status"],
+    pem = CONF_DIR / "server.pem"                           # the server's own certificate, accepted at comfy-tap login
+    own = ["--cacert", str(pem)] if pem.exists() else []
+    p = subprocess.run(["/usr/bin/curl", "-fsS", "-m", "8", *own, "-K", "-", c["CONTROLLER"].rstrip("/") + "/api/status"],
                        input='header = "Authorization: Bearer %s"\n' % pw.replace("\\", "\\\\").replace('"', '\\"'),
                        capture_output=True, text=True)     # on stdin, so the password is not in the process list
     if p.returncode != 0:
@@ -86,7 +88,7 @@ def check_alerts(c):
     try:
         st = json.loads(p.stdout)
     except ValueError:
-        log("controller sent no JSON")
+        log("controller sent no JSON (does the server use https now? then run comfy-tap login again)")
         return
     if st.get("login_required"):
         log("the controller refused the saved password; run comfy-tap login again")

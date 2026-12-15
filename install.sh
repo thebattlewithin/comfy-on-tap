@@ -149,6 +149,14 @@ main() {
 
   panel="$(sed -n 's/^CONTROLLER_PUBLIC_URL=//p' config.env)"
   say "Done. Next: open $panel"
+  case "$panel" in https:*)
+    echo "Your browser will warn you, once for each of the two pages. That is expected: the connection is encrypted, but only"
+    echo "your own server vouches for its certificate. To go on:"
+    echo "  Firefox         Advanced > Accept the Risk and Continue"
+    echo "  Chrome, Edge    Advanced > Proceed"
+    echo "  Safari          Show Details > visit this website"
+    echo;;
+  esac
   if [ "$(sed -n 's/^BIND_IP=//p' config.env)" = 127.0.0.1 ] && [ -n "${SSH_CONNECTION:-}" ]; then
     echo "The pages open only on the server itself. To reach them from your own computer, run this there and leave it open:"
     echo

@@ -88,7 +88,7 @@ outside that folder. You can [read the script](install.sh) first.
 You also need a [CloudRift](https://www.cloudrift.ai) account with some balance: with the default settings, about $5.10 to start the cheapest
 GPU and $6 for an RTX PRO 6000.
 
-Then **open the control panel right away**:
+Then **open the control panel right away**. Your browser warns you first, see [The warning in your browser](#the-warning-in-your-browser):
 
 1. Log in with the password **Gustav**. It only works for this first login.
 2. Choose your own password. Until you do, nothing else opens, for anybody.
@@ -105,6 +105,25 @@ cd comfy-on-tap
 ```
 
 </details>
+
+### The warning in your browser
+
+Both pages use https, so passwords and keys travel encrypted. The certificate is made by your own server, and no company vouches for it.
+That is why your browser says the connection is "not private" or "a potential security risk", once for each of the two pages. It is expected
+here, so go on:
+
+| Browser | Click |
+|---|---|
+| Firefox | Advanced > Accept the Risk and Continue |
+| Chrome, Edge | Advanced > Proceed |
+| Safari | Show Details > visit this website |
+
+To be sure that it is your server, compare the SHA-256 fingerprint that the browser shows with the one `setup.sh` printed. The certificate
+lasts more than two years and stays the same when you update, so the warning does not come back. **If it does come back** and you did not
+install again or change the server's name, stop and find out why.
+
+Do you have a web server with a real certificate? Set `HTTPS=0` in `config.env`, put your `https://` addresses in `COMFY_PUBLIC_URL` and
+`CONTROLLER_PUBLIC_URL`, run `./setup.sh`, and point your web server at ports 8188 and 8190.
 
 ### Settings
 
@@ -127,14 +146,14 @@ What you save there is used instead of `config.env`, which has the rest of the s
 
 ## Use
 
-1. Open ComfyUI at `http://YOUR-SERVER:8188` and load a template or your own workflow.
+1. Open ComfyUI at `https://YOUR-SERVER:8188` and load a template or your own workflow.
 2. Click the **power button** in the top bar, log in, pick a GPU and click **Turn on**. The list has only what can be
    rented now. The button is amber while the GPU starts and green when it is ready. See [While the GPU starts](#while-the-gpu-starts).
 3. Press **Run**. Missing models that the workflow links to are downloaded first, then it runs.
 4. Results appear in ComfyUI and are saved on the server in `data/output/cloudrift/`.
 5. Click the power button, then **Turn off**. If you forget, the idle guard does it.
 
-The control panel at `http://YOUR-SERVER:8190` also shows the log, costs and alerts, and can preload the models of official
+The control panel at `https://YOUR-SERVER:8190` also shows the log, costs and alerts, and can preload the models of official
 templates while the GPU starts.
 
 ### While the GPU starts
@@ -204,7 +223,7 @@ from the list if you do not want them.
 `client/comfy-tap` is a command-line remote for macOS and Linux (Python 3, nothing to install):
 
 ```bash
-client/comfy-tap login http://YOUR-SERVER:8190
+client/comfy-tap login https://YOUR-SERVER:8190
 client/comfy-tap on
 client/comfy-tap floor 2.50      # the low-balance cutoff
 ```
@@ -214,8 +233,8 @@ alerts as notifications.
 
 ## Security
 
-- **Use it on a private network or VPN only. Do not open its ports to the internet.** Traffic is plain HTTP, also the keys and
-  passwords you type on the Settings page.
+- **Use it on a private network or VPN only. Do not open its ports to the internet.** Traffic is encrypted,
+  but that does not keep strangers out: ComfyUI has no login (below).
 - **The password protects everything that spends money**: turning the GPU on, choosing it, holding it, changing the cutoff and the
   settings. It also hides the balance and the log.
 - **ComfyUI itself has no login.** Anyone who can reach port 8188 can see and change workflows and, *while the GPU is on*, run
@@ -271,6 +290,7 @@ python3 -m unittest discover tests
 | Path | What it is |
 |---|---|
 | `controller/` | Rents and sets up the GPU, holds the tunnel, runs the guards, serves the control panel |
+| `proxy/` | The web server (Caddy) in front of both pages: https, and http addresses sent on to it |
 | `controller/providers/` | Everything that knows about the company that rents out the GPU |
 | `custom_nodes/comfy-on-tap/` | The power button in ComfyUI |
 | `custom_nodes/comfy-on-tap-bridge/` | Sends Run to the GPU and brings the results back |

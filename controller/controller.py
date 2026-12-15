@@ -120,6 +120,7 @@ C = {
                          for k in ("COMFY_PUBLIC_URL", "CONTROLLER_PUBLIC_URL")}
                       | {"localhost", "127.0.0.1", "controller"}),
     "comfy_public_url": _env("COMFY_PUBLIC_URL", "http://localhost:8188"),
+    "https": _bool("HTTPS"),
     "login_days": max(1.0, _num("LOGIN_DAYS", 30)),
     "terminate_all_low": _bool("TERMINATE_ALL_ON_LOW_BALANCE"),
 }
@@ -2407,7 +2408,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _login_cookie(self):
         return [("Set-Cookie", f"{COOKIE}={new_session()}; Path=/; HttpOnly; SameSite=Strict; "
-                               f"Max-Age={int(C['login_days'] * 86400)}")]
+                               f"Max-Age={int(C['login_days'] * 86400)}" + ("; Secure" if C["https"] else ""))]
 
     def _denied(self):
         first = first_password()
@@ -2579,6 +2580,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self._send(404, {"error": "not found"})
 
 
+def watch_certificate():
+    """A new one is made by setup.sh, so say so in time. It lasts over two years and every update looks at it."""
+    while True:
+        cert = DATA / "tls" / "cert.pem"
+        if cert.exists() and subprocess.run(["openssl", "x509", "-in", str(cert), "-noout", "-checkend", str(30 * 86400)],
+                                            capture_output=True).returncode:
+            alert("warn", "The https certificate runs out soon", "Run the install line again (or ./setup.sh) on the server. It makes a new one.")
+        time.sleep(7 * 86400)
+
+
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -2601,6 +2612,8 @@ def main():
         else "the control panel password is in the data folder: controller/secrets/panel_password")
     threading.Thread(target=guard_loop, daemon=True, name="guard").start()
     threading.Thread(target=download_loop, daemon=True, name="downloads").start()
+    if C["https"]:
+        threading.Thread(target=watch_certificate, daemon=True, name="certificate").start()
     srv = Server(("0.0.0.0", int(_env("PORT", "8190"))), Handler)
     log("panel on :8190")
     srv.serve_forever()

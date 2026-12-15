@@ -1,0 +1,17 @@
+# HTTPS=0: plain http, for people who put their own web server with a certificate in front.
+{
+	admin off
+	persist_config off
+	auto_https off
+	log {
+		level WARN
+	}
+}
+
+http://:8188 {
+	import pages.caddyfile comfy:8188
+}
+
+http://:8190 {
+	import pages.caddyfile controller:8190
+}

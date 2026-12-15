@@ -43,14 +43,17 @@ jobs:
           printf 'y\ny\n1\n' | script -qefc "$run" /dev/null
       - name: Does it answer, and only on this machine?
         run: |
-          for i in $(seq 60); do curl -sf -o /dev/null http://127.0.0.1:8188/system_stats && break; sleep 5; done
-          curl -sf -o /dev/null http://127.0.0.1:8188/system_stats
-          curl -sf http://127.0.0.1:8190/api/status | tee /dev/stderr | grep -q '"first_password": true'
-          curl -sf -o /dev/null http://127.0.0.1:8190/
-          ! curl -s -m 5 -o /dev/null "http://$(hostname -I | awk '{print $1}'):8188/"
+          home=$([ "${{ matrix.user }}" = normal ] && echo "$HOME" || echo /root)
+          sudo cat "$home/comfy-on-tap/data/controller/tls/cert.pem" > cert.pem
+          for i in $(seq 60); do curl -sf --cacert cert.pem -o /dev/null https://localhost:8188/system_stats && break; sleep 5; done
+          curl -sf --cacert cert.pem -o /dev/null https://localhost:8188/system_stats
+          curl -sf --cacert cert.pem https://127.0.0.1:8190/api/status | tee /dev/stderr | grep -q '"first_password": true'
+          curl -sf --cacert cert.pem -o /dev/null https://localhost:8190/
+          curl -s -o /dev/null -w '%{redirect_url}' http://localhost:8190/ | tee /dev/stderr | grep -q '^https://localhost:8190/'
+          ! curl -sk -m 5 -o /dev/null "https://$(hostname -I | awk '{print $1}'):8188/"
       - name: Logs
         if: failure()
-        run: sudo docker ps -a; sudo docker logs comfy-on-tap-controller; sudo docker logs --tail 80 comfy-on-tap-comfyui
+        run: sudo docker ps -a; sudo docker logs comfy-on-tap-proxy; sudo docker logs comfy-on-tap-controller; sudo docker logs --tail 80 comfy-on-tap-comfyui
 
   mac:
     runs-on: macos-latest

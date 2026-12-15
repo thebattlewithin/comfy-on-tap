@@ -1,0 +1,10 @@
+reverse_proxy {args[0]}
+
+# Nobody answers behind this door (yet): ComfyUI needs a few minutes for its first start.
+handle_errors 502 503 504 {
+	header Content-Type "text/html; charset=utf-8"
+	header Cache-Control no-store
+	header Retry-After 5
+	respond `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta http-equiv="refresh" content="5"><title>Starting</title>
+<body style="font:18px/1.5 sans-serif;background:#4d1419;color:#fff4d9;display:grid;place-content:center;min-height:90vh;text-align:center;padding:0 20px"><h1>Still being poured</h1><p>This page is starting. The first time takes a few minutes. It opens by itself.</p>` 503
+}
