@@ -13,7 +13,7 @@ Files appear in the destination only when complete (they are copied to a hidden 
   comfy-pull.py --reset    forget the ledger (the next pass copies everything again)
 
 Settings in ~/.config/comfy-on-tap/client.conf as KEY=value lines (install-mac.sh writes HOST and
-CONTROLLER); defaults below. Alerts need the password that `comfy-tap login` saves.
+CONTROLLER); defaults below. Alerts need the password that `gustav-tap login` saves.
 Standard library only; works with the macOS python3 (3.9).
 """
 import fcntl
@@ -73,11 +73,11 @@ def check_alerts(c):
     except OSError:
         pw = ""
     if not c["CONTROLLER"] or not pw:
-        return                                              # no `comfy-tap login` yet: copy files only
+        return                                              # no `gustav-tap login` yet: copy files only
     seen_f = CONF_DIR / "alerts-seen.json"
     # /usr/bin/curl, not urllib: macOS Local Network privacy blocks python3 started by launchd from
     # reaching LAN hosts ("No route to host"); Apple's own binaries (curl, ssh) are exempt.
-    pem = CONF_DIR / "server.pem"                           # the server's own certificate, accepted at comfy-tap login
+    pem = CONF_DIR / "server.pem"                           # the server's own certificate, accepted at gustav-tap login
     own = ["--cacert", str(pem)] if pem.exists() else []
     p = subprocess.run(["/usr/bin/curl", "-fsS", "-m", "8", *own, "-K", "-", c["CONTROLLER"].rstrip("/") + "/api/status"],
                        input='header = "Authorization: Bearer %s"\n' % pw.replace("\\", "\\\\").replace('"', '\\"'),
@@ -88,10 +88,10 @@ def check_alerts(c):
     try:
         st = json.loads(p.stdout)
     except ValueError:
-        log("controller sent no JSON (does the server use https now? then run comfy-tap login again)")
+        log("controller sent no JSON (does the server use https now? then run gustav-tap login again)")
         return
     if st.get("login_required"):
-        log("the controller refused the saved password; run comfy-tap login again")
+        log("the controller refused the saved password; run gustav-tap login again")
         return
     alerts = st.get("alerts") or []
     try:

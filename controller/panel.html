@@ -662,7 +662,7 @@ async function loadSettings() {
     el.min = l.min; el.max = l.max;
     if (!el.dataset.typed) el.value = key === "max_price" ? l.value.toFixed(2) : l.value;
   }
-  $("pwHint").textContent = `At least ${j.min_password} characters. Everybody else is logged out, and comfy-tap needs a new login.`;
+  $("pwHint").textContent = `At least ${j.min_password} characters. Everybody else is logged out, and gustav-tap needs a new login.`;
 }
 async function saveSetting(form, path, body) {          // the answer stays next to the form, so it can be read in peace
   const said = form.querySelector(".said"), buttons = [...form.querySelectorAll("button")];

@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 thebattlewithin
 # SPDX-License-Identifier: AGPL-3.0-only
-"""comfy-tap: control the GPU worker from a terminal (macOS or Linux).
+"""gustav-tap: control the GPU worker from a terminal (macOS or Linux).
 
-  comfy-tap login URL     save the control panel address and password, e.g. https://my-server:8190
+  gustav-tap login URL     save the control panel address and password, e.g. https://my-server:8190
 
-  comfy-tap status        state, worker, balance, idle guard
-  comfy-tap gpus          the GPUs free right now, fresh from the provider (* = the current choice)
-  comfy-tap gpu CHOICE    pick one: a NAME|DATACENTER from `gpus`, auto (GPU_MATCH), or cheapest (best value)
-  comfy-tap on [TEMPLATE ...]   rent and set up the worker (optionally preload template models)
-  comfy-tap switch        during a slow start: move to the better GPU that `status` suggests
-  comfy-tap off           terminate the worker
-  comfy-tap hold [MIN]    pause the idle guard (default 60 min)
-  comfy-tap idle MIN      set the idle guard (0 = off)
-  comfy-tap floor DOLLARS set the low-balance cutoff (at least 0.01)
-  comfy-tap open          open ComfyUI and the control panel in the browser
-  comfy-tap log [N]       last N controller log lines
-  comfy-tap pull          copy new outputs to this computer now (see install-mac.sh)
+  gustav-tap status        state, worker, balance, idle guard
+  gustav-tap gpus          the GPUs free right now, fresh from the provider (* = the current choice)
+  gustav-tap gpu CHOICE    pick one: a NAME|DATACENTER from `gpus`, auto (GPU_MATCH), or cheapest (best value)
+  gustav-tap on [TEMPLATE ...]   rent and set up the worker (optionally preload template models)
+  gustav-tap switch        during a slow start: move to the better GPU that `status` suggests
+  gustav-tap off           terminate the worker
+  gustav-tap hold [MIN]    pause the idle guard (default 60 min)
+  gustav-tap idle MIN      set the idle guard (0 = off)
+  gustav-tap floor DOLLARS set the low-balance cutoff (at least 0.01)
+  gustav-tap open          open ComfyUI and the control panel in the browser
+  gustav-tap log [N]       last N controller log lines
+  gustav-tap pull          copy new outputs to this computer now (see install-mac.sh)
 
 Settings are in ~/.config/comfy-on-tap: client.conf (CONTROLLER=...), password (mode 600) and server.pem,
 the server's own certificate: after you said yes to it at login, only exactly that one is accepted.
@@ -91,11 +91,11 @@ def send(req, timeout, url=""):
         return opener().open(req, timeout=timeout)
     except urllib.error.HTTPError as e:
         if e.code in (301, 302, 307, 308):
-            sys.exit("The server uses https now. Run: comfy-tap login %s" % (url or CTL).replace("http://", "https://", 1))
+            sys.exit("The server uses https now. Run: gustav-tap login %s" % (url or CTL).replace("http://", "https://", 1))
         raise
     except urllib.error.URLError as e:
         if isinstance(e.reason, ssl.SSLError):
-            sys.exit("The server's certificate is not the one you accepted. If it was installed again or renewed, run: comfy-tap login %s"
+            sys.exit("The server's certificate is not the one you accepted. If it was installed again or renewed, run: gustav-tap login %s"
                      % (url or CTL).replace("http://", "https://", 1))
         sys.exit("Cannot reach %s: %s" % (url or CTL, e.reason))
 
@@ -160,9 +160,9 @@ def get(path):
         if e.code != 401:
             sys.exit(j.get("error") or "HTTP %d" % e.code)
     if j.get("first_password"):
-        sys.exit("First open %s in a browser and choose your own password. Then run: comfy-tap login %s" % (CTL, CTL))
+        sys.exit("First open %s in a browser and choose your own password. Then run: gustav-tap login %s" % (CTL, CTL))
     if j.get("login_required"):
-        sys.exit("Not logged in, or the password changed. Run: comfy-tap login %s" % CTL)
+        sys.exit("Not logged in, or the password changed. Run: gustav-tap login %s" % CTL)
     return j
 
 
@@ -198,7 +198,7 @@ def status():
         if g["note"]:
             print("           " + g["note"])
         if g.get("switch"):
-            print("           %s is free at %s/h. To switch: comfy-tap switch" % (g["switch"]["label"], money(g["switch"]["cents"])))
+            print("           %s is free at %s/h. To switch: gustav-tap switch" % (g["switch"]["label"], money(g["switch"]["cents"])))
     if i:
         print("worker     %s  %s/h  up %.0f min  ~%s so far" % (i["type"], money(i["cost_per_hour_cents"]),
                                                               i["uptime_s"] / 60, money(i["cost_so_far_cents"])))
@@ -225,7 +225,7 @@ def main():
     elif cmd in ("login", "help", "-h", "--help"):
         print(__doc__)
     elif not CTL:
-        sys.exit("Run this first: comfy-tap login https://YOUR-SERVER:8190")
+        sys.exit("Run this first: gustav-tap login https://YOUR-SERVER:8190")
     elif cmd == "status":
         status()
     elif cmd == "gpus":
@@ -263,12 +263,12 @@ def main():
         elif not offers:
             print("No GPU is free right now.")
         elif s["phase"] == "off" and not s.get("offer"):
-            print("Your saved choice (%s) is not available now. Pick one with: comfy-tap gpu CHOICE" % s["gpu_choice"])
+            print("Your saved choice (%s) is not available now. Pick one with: gustav-tap gpu CHOICE" % s["gpu_choice"])
     elif cmd == "gpu":
         post("/api/gpu", {"choice": a[1] if len(a) > 1 else "auto"})
     elif cmd == "on":
         post("/api/on", {"preload": a[1:]})
-        print("See how far it is with: comfy-tap status")
+        print("See how far it is with: gustav-tap status")
     elif cmd == "off":
         post("/api/off")
     elif cmd == "switch":

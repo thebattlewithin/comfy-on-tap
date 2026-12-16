@@ -139,7 +139,7 @@ The **Settings** button in the control panel has:
 | Password | Changes the control panel password and logs everybody else out |
 
 **Creator mode**, for streams and tutorials: tick it next to the balance, in the control panel or in ComfyUI's power menu. Both then
-show `$*****.**` instead of your balance, also in alerts, messages, the log, `comfy-tap` and the Mac notifications. Prices, the cost of a
+show `$*****.**` instead of your balance, also in alerts, messages, the log, `gustav-tap` and the Mac notifications. Prices, the cost of a
 session and your cutoff stay visible. It cannot hide anything on CloudRift's own website, so do not open their console on a stream. Alerts
 sent through `NTFY_URL` keep the real amounts.
 
@@ -161,7 +161,7 @@ templates while the GPU starts.
 ### While the GPU starts
 
 Starting takes **a few minutes, and on a slow machine up to half an hour**. A whole computer is rented, boots, and gets ComfyUI and PyTorch
-installed. The menu, the control panel and `comfy-tap status` show which step it is at and for how long:
+installed. The menu, the control panel and `gustav-tap status` show which step it is at and for how long:
 
 | Step | What to expect |
 |---|---|
@@ -224,12 +224,12 @@ from the list if you do not want them.
 
 ### From your own computer (optional)
 
-`client/comfy-tap` is a command-line remote for macOS and Linux (Python 3, nothing to install):
+`client/gustav-tap` (called `comfy-tap` before December 16, 2026) is a command-line remote for macOS and Linux (Python 3, nothing to install):
 
 ```bash
-client/comfy-tap login https://YOUR-SERVER:8190
-client/comfy-tap on
-client/comfy-tap floor 2.50      # the low-balance cutoff
+client/gustav-tap login https://YOUR-SERVER:8190
+client/gustav-tap on
+client/gustav-tap floor 2.50      # the low-balance cutoff
 ```
 
 On a Mac, `client/install-mac.sh user@YOUR-SERVER` also copies finished results to `~/ComfyUI Exports` every minute and shows the

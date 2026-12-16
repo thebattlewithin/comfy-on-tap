@@ -1380,7 +1380,7 @@ def sync_nodes_job():
 
 # ============================================================================= progress of a start
 # What a start is doing, in words for somebody who has never done this. A start takes minutes and is silent for much of
-# that, which looks like a hang. The pages and comfy-tap show what progress() says.
+# that, which looks like a hang. The pages and gustav-tap show what progress() says.
 HEARTBEAT = "@@ "                     # bootstrap.sh reports "@@ disk BYTES" every 10 s while it sets the machine up
 STEPS = {                             # key: (name, what happens, minutes after which it counts as slow)
     "rent": ("Rent a GPU", "Asking {provider} for a machine.", 3),

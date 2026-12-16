@@ -1231,13 +1231,13 @@ class Https(unittest.TestCase):
             self.assertNotEqual(self.cert.fingerprint(folder), first)
 
     @unittest.skipIf("LibreSSL" in __import__("ssl").OPENSSL_VERSION, "the LibreSSL in Apple's Python cannot be this server")
-    def test_comfy_tap_talks_only_to_the_accepted_certificate(self):
+    def test_gustav_tap_talks_only_to_the_accepted_certificate(self):
         import importlib.machinery
         import ssl
         import urllib.request
-        loader = importlib.machinery.SourceFileLoader("comfy_tap", str(ROOT / "client" / "comfy-tap"))
+        loader = importlib.machinery.SourceFileLoader("gustav_tap", str(ROOT / "client" / "gustav-tap"))
         with mock.patch.object(sys, "dont_write_bytecode", True):
-            tap = importlib.util.module_from_spec(importlib.util.spec_from_loader("comfy_tap", loader))
+            tap = importlib.util.module_from_spec(importlib.util.spec_from_loader("gustav_tap", loader))
             loader.exec_module(tap)
         got = []
 

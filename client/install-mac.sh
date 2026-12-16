@@ -4,7 +4,7 @@
 # Optional. Installs the Mac side of comfy-on-tap:
 #   * comfy-pull (copies finished outputs from the server to ~/ComfyUI Exports and shows the
 #     GPU controller's alerts as notifications), run by launchd every minute
-#   * comfy-tap, a small command-line remote for the GPU worker
+#   * gustav-tap, a small command-line remote for the GPU worker
 # Files go to ~/.local/share/comfy-on-tap (launchd jobs cannot read scripts kept on the Desktop).
 #
 #   ./install-mac.sh user@server [FOLDER]   install or update. FOLDER is where comfy-on-tap is on the server
@@ -19,7 +19,7 @@ LOG="$HOME/Library/Logs/comfy-on-tap-pull.log"
 
 if [ "${1:-}" = uninstall ]; then
   launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-  rm -f "$PLIST" "$APP/comfy-pull.py" "$APP/comfy-tap" "$HOME/.local/bin/comfy-tap"
+  rm -f "$PLIST" "$APP/comfy-pull.py" "$APP/gustav-tap" "$HOME/.local/bin/gustav-tap" "$APP/comfy-tap" "$HOME/.local/bin/comfy-tap"
   echo "removed (ledger and settings in ~/.config/comfy-on-tap were kept)"
   exit 0
 fi
@@ -30,8 +30,9 @@ if [ -z "$HOST" ] && [ ! -f "$CONF" ]; then sed -n '2,10p' "$0"; exit 1; fi
 
 mkdir -p "$APP" "$HOME/Library/LaunchAgents" "$HOME/.config/comfy-on-tap" "$HOME/.local/bin"
 install -m 755 "$here/comfy-pull.py" "$APP/comfy-pull.py"
-install -m 755 "$here/comfy-tap" "$APP/comfy-tap"
-ln -sf "$APP/comfy-tap" "$HOME/.local/bin/comfy-tap"
+install -m 755 "$here/gustav-tap" "$APP/gustav-tap"
+ln -sf "$APP/gustav-tap" "$HOME/.local/bin/gustav-tap"
+if [ -e "$APP/comfy-tap" ]; then ln -sf "$APP/gustav-tap" "$APP/comfy-tap"; fi      # its name before December 16, 2026
 
 if [ -n "$HOST" ]; then
   touch "$CONF"
@@ -61,5 +62,5 @@ EOF
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 echo "installed: launchd job $LABEL (every 60 s), log $LOG"
-echo "command:   $HOME/.local/bin/comfy-tap  (status | on | off | hold | open | log | pull)"
-echo "next:      comfy-tap login https://YOUR-SERVER:8190    (needed for commands and notifications)"
+echo "command:   $HOME/.local/bin/gustav-tap  (status | on | off | hold | open | log | pull)"
+echo "next:      gustav-tap login https://YOUR-SERVER:8190    (needed for commands and notifications)"
