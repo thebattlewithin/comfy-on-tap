@@ -56,6 +56,14 @@ mkdir -p "$W/logs"
 [ -f "$W/secrets.env" ] && { set -a; . "$W/secrets.env"; set +a; }
 
 # --------------------------------------------------------------------------- base
+# One try. While Ubuntu publishes an update, some of its servers do not have the new files yet and answer 404
+# (2026-12-16: 3 of 9). A fresh package list and another try, often at another server, gets past that.
+system_packages() {
+  sudo apt-get -o DPkg::Lock::Timeout=600 -o Acquire::Retries=3 update -qq &&
+    sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 -o Acquire::Retries=3 install -y -qq \
+      git aria2 ffmpeg libgl1 libglib2.0-0 build-essential python3-dev >/dev/null
+}
+
 base() {
   say "Machine"
   [ "$(uname -s)" = Linux ] || die "run this on the CloudRift VM"
@@ -72,9 +80,13 @@ base() {
   # "CalledProcessError: gcc ... triton/backends/nvidia/driver.c".
   if ! command -v aria2c >/dev/null || ! command -v ffmpeg >/dev/null || ! command -v git >/dev/null \
      || ! ls /usr/include/python3*/Python.h >/dev/null 2>&1; then
-    sudo apt-get -o DPkg::Lock::Timeout=600 update -qq
-    sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq \
-      git aria2 ffmpeg libgl1 libglib2.0-0 build-essential python3-dev >/dev/null
+    local try
+    for try in 1 2 3 4 5; do
+      system_packages && break
+      [ "$try" -lt 5 ] || die "Ubuntu's packages could not be installed in 5 tries"
+      warn "installing Ubuntu's packages failed (try $try of 5); trying again in $((try * 10)) s"
+      sleep $((try * 10))
+    done
   fi
   if ! command -v uv >/dev/null; then
     # uv downloads in parallel, which is much faster than plain pip here.

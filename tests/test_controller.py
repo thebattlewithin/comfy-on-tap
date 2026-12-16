@@ -863,6 +863,38 @@ class SetupScript(unittest.TestCase):
         self.assertLess(secs, 5)
 
 
+class PackageRetries(unittest.TestCase):
+    """Ubuntu's servers can lack a file for a while; worker/bootstrap.sh then tries again. No real sudo, apt or waiting."""
+    def run_base(self, failures):
+        text = (ROOT / "worker" / "bootstrap.sh").read_text()
+        with tempfile.TemporaryDirectory() as home:
+            h = pathlib.Path(home)
+            (h / "base.sh").write_text(text[:text.index("# --------------------------------------------------------------------------- ComfyUI")] + "base\necho BASE-OK\n")
+            (h / "bin").mkdir()
+            stubs = {"uname": "echo Linux", "nvidia-smi": "echo GPU", "df": "echo disk; echo disk", "uv": "echo uv", "sleep": "echo $1 >> $HOME/sleeps",
+                     "sudo": 'case "$*" in *" install "*) echo x >> $HOME/installs; '
+                             f'[ $(wc -l < $HOME/installs) -gt {failures} ] || {{ echo "E: 404 Not Found" >&2; exit 100; }};; '
+                             "*) echo x >> $HOME/updates;; esac"}
+            for name, body in stubs.items():
+                (h / "bin" / name).write_text("#!/bin/sh\n" + body + "\n")
+                (h / "bin" / name).chmod(0o755)
+            p = subprocess.run(["bash", str(h / "base.sh")], cwd=home, capture_output=True, text=True, timeout=20,
+                               env={"HOME": home, "PATH": f"{h / 'bin'}:/usr/bin:/bin"})
+            count = lambda n: len((h / n).read_text().split()) if (h / n).exists() else 0
+            return p, count("installs"), count("updates")
+
+    def test_tries_again_with_a_fresh_list(self):
+        p, installs, updates = self.run_base(2)
+        self.assertEqual((p.returncode, installs, updates), (0, 3, 3), p.stdout + p.stderr)
+        self.assertIn("BASE-OK", p.stdout)
+
+    def test_gives_up_after_five(self):
+        p, installs, _ = self.run_base(99)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(installs, 5)
+        self.assertNotIn("BASE-OK", p.stdout)
+
+
 class Tokens(Base):
     def test_tokens_are_wiped_before_the_worker_is_ended(self):
         order = []
